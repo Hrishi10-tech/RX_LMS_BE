@@ -1,0 +1,13 @@
+-- Drop the CallEvent table: the voice / video / group-call feature is gone.
+--
+-- The calls themselves were removed earlier (WebRTC peer-to-peer, so they
+-- needed a TURN server to work between two networks and capped a conference at
+-- 6 participants). This table was the call log — the last thing still carrying
+-- the feature in the schema. Nothing in the application read or wrote it: the
+-- only references left were two unused `User` relation fields and the
+-- backup/restore registry, which are removed in the same commit.
+--
+-- Verified empty (0 rows) on the live database before writing this, so the drop
+-- destroys no history. CASCADE clears the two foreign keys to "User"
+-- (CallerEvents / CalleeEvents); it does not touch the User rows themselves.
+DROP TABLE IF EXISTS "CallEvent" CASCADE;

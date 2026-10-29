@@ -1,0 +1,34 @@
+{
+  "compilerOptions": {
+    "module": "commonjs",
+    "declaration": true,
+    "removeComments": true,
+    "emitDecoratorMetadata": true,
+    "experimentalDecorators": true,
+    "allowSyntheticDefaultImports": true,
+    "target": "es2021",
+    "sourceMap": true,
+    "outDir": "./dist",
+    "baseUrl": "./",
+    "incremental": true,
+    "skipLibCheck": true,
+    "strictNullChecks": false,
+    "noImplicitAny": false,
+    "strictBindCallApply": false,
+    "forceConsistentCasingInFileNames": false,
+    "noFallthroughCasesInSwitch": false,
+    "jsx": "react",
+    "esModuleInterop": true
+  },
+  // Restrict the build inputs to `src/` so the production output lands in
+  // `dist/<file>.js` (matching `npm run start:prod` which points at
+  // `dist/main`). Without this, one-off scripts under `scripts/` would
+  // raise the common root and shift output into `dist/src/...`, breaking
+  // production starts. Scripts are still runnable directly via ts-node.
+  "include": ["src/**/*"],
+  // Specs are excluded from the APP build: they compile as ESM under
+  // tsconfig.spec.json so Jest can load NestJS 12, which is ESM-only, and
+  // one of them uses `import.meta` — illegal in this CommonJS target.
+  // They are still fully type-checked, by `jest` via ts-jest.
+  "exclude": ["node_modules", "dist", "scripts", "test", "src/**/*.spec.ts"]
+}

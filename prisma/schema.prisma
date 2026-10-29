@@ -1,0 +1,3342 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// -----------------------------------------------------------------------------
+// ENUMS
+// -----------------------------------------------------------------------------
+
+enum UserRole {
+  SUPER_ADMIN
+  ADMIN
+  MANAGER
+  USER
+  LAB
+  PROCUREMENT
+  INVENTORY
+  FINANCE
+  // Associate Finance — read-only finance assistant. Sees the same
+  // Payments & Spend + Fixed Assets surface as FINANCE but cannot
+  // mark indents paid or modify asset records. Used when finance
+  // wants to delegate visibility without delegating authority.
+  ASSOCIATE_FINANCE
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// How a department's indents must be signed off.
+///
+/// MANAGER_OPTIONAL is the default BECAUSE it is what every department did
+/// before this field existed: tech approval by a department Admin, alone, was
+/// the whole gate. Adding the manager stage under OR widens who may sign
+/// rather than narrowing it, so an existing deployment behaves identically the
+/// day the migration lands and only changes where someone opts in.
+/// Whether the MANAGER's signature is required on an indent. The department
+/// admin signs either way, so this is not a choice between two signatories.
+enum IndentApprovalMode {
+  /// Manager signs first, then the admin — and the admin's approval is
+  /// REFUSED until the manager has signed. The only way past is the automatic
+  /// skip when the requester has no manager at all.
+  MANAGER_REQUIRED
+  /// The manager is expected first and the indent sits in their queue, but the
+  /// admin is not held up: signing ahead of them warns, records a bypass and
+  /// notifies the manager. A manager signing alone does NOT complete it — the
+  /// admin's signature is what finishes an indent in both modes.
+  MANAGER_OPTIONAL
+}
+
+enum RequestStatus {
+  PENDING
+  APPROVED
+  IN_USE
+  YET_TO_ISSUE
+  OVERDUE
+  RETURN_REQUESTED
+  RETURNED
+  REJECTED
+  DISPOSED
+  EMBEDDED
+  CONSUMED
+}
+
+enum ItemDisposition {
+  IN_USE
+  EMBEDDED
+  CONSUMED
+  DAMAGED
+  LONG_TERM_LOAN
+  RETURNED_GOOD
+  RETURNED_DAMAGED
+  DISPOSED
+}
+
+enum InventoryEventType {
+  STOCK_IN
+  STOCK_OUT
+  RETURN
+  DISPOSITION_CHANGE
+  ADJUSTMENT
+  DISPOSAL
+}
+
+/// HOW stock arrived, for the events where that is a distinct question.
+///
+/// `eventType` says what KIND of movement happened; it cannot say whether a
+/// STOCK_IN was somebody typing one item in, a spreadsheet of four hundred, or
+/// a delivery against an indent. Those are the same event with very different
+/// provenance, and the audit trail could not tell them apart.
+///
+/// Null on movements where the question does not arise (an issue, a return) —
+/// there the linked request already says where it went.
+enum InventoryEventSource {
+  MANUAL_ADD
+  BULK_UPLOAD
+  PROCUREMENT
+  MERGE
+  /// Not observed — inferred from the item's createdAt when creation logging
+  /// was introduced, so a pre-existing item still has a beginning. Kept
+  /// distinct so a reconstructed row is never mistaken for a recorded one.
+  RECONSTRUCTED
+}
+
+enum IndentStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  QUOTATION_IN_PROGRESS
+  // Inserted between firm-quote re-approval and finance handoff.
+  // The indent has cleared all approvals; procurement now picks the
+  // payment method (online / wire / cheque / etc.) and adds any
+  // banking details before passing the file to Finance.
+  READY_FOR_PAYMENT
+  AWAITING_PAYMENT
+  PAYMENT_DONE
+  ORDERED
+  IN_TRANSIT
+  // Some vendor shipments have arrived and been shelved while others are
+  // still in transit. Per-vendor receive: each VendorAllocation is received
+  // independently (actualDeliveryDate set per row); the indent sits here
+  // until every allocation has landed, then flips to RECEIVED.
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CANCELLED
+}
+
+// Customs duty on an in-transit indent splits into two purchases that
+// Finance pays separately — INTERNAL (local/INR charges: CHA fees,
+// handling) and INTERNATIONAL (the foreign customs duty).
+enum CustomsDutyKind {
+  INTERNAL
+  INTERNATIONAL
+}
+
+enum CustomsDutyStatus {
+  PENDING
+  PAID
+}
+
+// Refund tracking on a cancelled-after-payment indent. NONE is the
+// default (no refund relevant — e.g. indent was cancelled before any
+// payment). PENDING + DISPUTED count in the "refunds pending" sidebar
+// badge so the finance team can't lose track of money owed back to us.
+enum RefundStatus {
+  NONE
+  PENDING
+  RECEIVED
+  WRITE_OFF
+  DISPUTED
+}
+
+// Per-vendor-order lifecycle. THIS is the "Status" column the user updates per
+// row in the BOM slip table — each vendor order advances on its own timeline
+// (one vendor can be RECEIVED while another is still AWAITING_PAYMENT). The
+// indent has no single status of its own anymore; it's just the list that
+// groups these rows. Refund (a cancelled order's money coming back) is tracked
+// separately on refundStatus, exactly like the indent used to.
+enum VendorOrderStatus {
+  AWAITING_PAYMENT // handed to Finance, not yet paid
+  PAID // Finance paid this vendor (txn + receipt recorded)
+  ORDERED // procurement placed the order on the vendor's site
+  IN_TRANSIT // shipped
+  RECEIVED // arrived + shelved
+  CANCELLED // order pulled; chase the refund via refundStatus
+}
+
+// Per-line physical shipment stage, set AFTER the order is placed (ORDERED).
+// This is the SINGLE source of truth for "where is this line right now" —
+// VendorOrder.status (IN_TRANSIT / RECEIVED) and the indent rollup are both
+// derived from these per-line stages, so the three axes can never disagree.
+// CUSTOMS is a real stage (international shipments clearing duty), not a
+// pseudo-status; it surfaces the existing customs-duty queue. REACHED is set
+// when inventory shelves the line (alongside actualDeliveryDate).
+enum ShipmentStage {
+  IN_TRANSIT // dispatched, on its way
+  CUSTOMS // held at customs / clearing duty
+  REACHED // physically arrived + shelved
+}
+
+enum AssetCategory {
+  MACHINERIES
+  RND_EQUIPMENT
+  FURNITURE_FIXTURES
+  COMPUTERS_IT
+  TOOLS_SMALL_INSTRUMENTS
+  SAFETY_EQUIPMENT
+  INVENTORY_COMPONENTS
+}
+
+enum AssetCondition {
+  WORKING
+  NEEDS_REPAIR
+  DAMAGED
+  DISPOSED
+}
+
+enum ComponentCategory {
+  ELECTRONIC_PASSIVE
+  ELECTRONIC_ACTIVE
+  MECHANICAL_TOOLS
+  ELECTRONICS_GENERAL_ACCESSORIES
+  ELECTRONICS_TOOLS
+  MECHANICAL_3D_PRINTING
+  PACKING_MATERIALS
+  SAFETY_WEARABLE
+  STATIONARY_OFFICE
+  CLEANING_ITEMS
+  PCB_STENCILS
+}
+
+enum Nature {
+  TEMPORARY
+  PERMANENT
+}
+
+enum DurationUnit {
+  MINUTES
+  HOURS
+  DAYS
+  WEEKS
+  MONTHS
+}
+
+enum NotificationType {
+  OVERDUE
+  DUE_SOON
+  APPROVAL
+  INFO
+  WARNING
+  REMINDER
+}
+
+enum InventoryStatus {
+  OUT_OF_STOCK
+  LOW_STOCK
+  AVAILABLE
+  NEEDS_CATEGORIZATION
+}
+
+enum MessageStatus {
+  SENT
+  DELIVERED
+  READ
+}
+
+enum ConversationType {
+  DIRECT
+  GROUP
+}
+
+// -----------------------------------------------------------------------------
+// MODELS
+// -----------------------------------------------------------------------------
+
+model Department {
+  id                 String             @id @default(uuid())
+  name               String
+  /// Whether this department's indents need the manager AND the admin, or
+  /// either one. Per-department because the sign-off chain genuinely differs:
+  /// Software and Marketing want both, Hardware wants whoever is around.
+  indentApprovalMode IndentApprovalMode @default(MANAGER_OPTIONAL)
+  parentId           String?
+  parent             Department?        @relation("DepartmentHierarchy", fields: [parentId], references: [id])
+  /// Set on the three departments that are also roles: 'FINANCE',
+  /// 'PROCUREMENT', 'INVENTORY'. Finance, Associate Finance, Procurement and
+  /// Inventory people work for every department, so their records carry no
+  /// department; this is the one they raise their OWN needs under (Anushiya's
+  /// pens → Finance). Looked up by this key, never by name, so renaming the
+  /// department is safe. Created/adopted at start-up (role-home-departments).
+  roleHome           String?            @unique
+  children           Department[]       @relation("DepartmentHierarchy")
+
+  users             User[]
+  inventory         InventoryItem[]
+  indents           Indent[]
+  componentRequests ComponentRequest[]
+  adminDepartments  AdminDepartment[]
+  fixedAssets       FixedAsset[]
+  bomLists          BomList[]
+  assetLocations    AssetLocationDepartment[]
+  assetIntakes      AssetIntake[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  /// the department tree is walked up and down on every scoped request
+  @@index([parentId])
+}
+
+model User {
+  id                  String    @id @default(uuid())
+  // Uniqueness is enforced by a DB-level *partial* unique index (only live
+  // rows — `WHERE deletedAt IS NULL` — count). Prisma's `@unique` would
+  // create a full-table unique that conflicts with soft-deleted rows, so we
+  // manage the partial index out-of-band via a raw SQL migration.
+  //
+  // `User_email_live_key`, keyed on lower(btrim(email)) because that is how
+  // auth.service identifies a person at sign-in. Created by
+  // `20261016120000_restore_dropped_unique_indexes` — between May and then
+  // this comment described an index that `20260525130703` had dropped and
+  // nothing had replaced, and six accounts could share one address.
+  //
+  // Because Prisma cannot express it, `prisma migrate dev` will offer to drop
+  // it again. Do not accept that. `e2e/schema-guards.spec.ts` fails if it
+  // goes missing.
+  email               String
+  password            String
+  name                String
+  /// When this user was promoted to FINANCE, and by whom. Together they define
+  /// a short UNDO window: a Finance caller may demote a Finance user only if
+  /// they promoted that same person, minutes ago. Without it, a newly promoted
+  /// Finance user could demote the original and become the sole owner of the
+  /// payment queue. Null for anyone this system never saw promoted, which
+  /// closes the window rather than opening it.
+  financePromotedAt   DateTime? @db.Timestamp(6)
+  financePromotedById String?
+
+  /// The password in readable form, so an admin can look up a credential they
+  /// issued. AES-256-GCM under VAULT_SECRET_KEY — the same envelope the
+  /// platform-credentials vault uses (VaultCryptoService), never a plain
+  /// column. `password` above stays the bcrypt hash and remains the only thing
+  /// login is ever checked against; this is a side-copy for display.
+  ///
+  /// Only written on paths where an admin/manager chose the password (user
+  /// create, admin reset), because those are credentials the person who typed
+  /// them already knows. Deliberately NULL when the user set it themselves via
+  /// the forgot-password flow — see visiblePasswordSelfChangedAt.
+  ///
+  /// These columns must never reach an HTTP response. `password` used to be
+  /// stripped by hand at six separate destructure sites; that pattern does not
+  /// scale to five more fields, so every one of those sites now goes through
+  /// stripUserSecrets() instead (common/utils/strip-user-secrets.util.ts).
+  visiblePasswordEnc     String?
+  visiblePasswordIv      String? // AES initialization vector
+  visiblePasswordAuthTag String? // GCM auth tag
+
+  /// Display provenance for the above — who issued this credential and when.
+  /// Stored as a name rather than a user FK on purpose: it exists to render a
+  /// line of text, and the authoritative who-did-what record already lives in
+  /// ApprovalHistory keyed by actor id. A plain string also avoids adding a
+  /// self-referential FK to User.
+  visiblePasswordSetByName String?
+  visiblePasswordSetAt     DateTime?
+
+  /// Set when the user chose their own password (forgot-password flow), which
+  /// also clears the three columns above. Lets the UI tell "this person changed
+  /// it themselves, so we don't have it" apart from "never recorded" —
+  /// otherwise both are just NULL and the page would have to lie about one.
+  visiblePasswordSelfChangedAt DateTime?
+
+  role         UserRole
+  departmentId String?
+  department   Department? @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+
+  // Physical room this person works in — see the AssetLocation model.
+  // Independent of departmentId on purpose: one room holds several
+  // departments, and one department spreads across rooms, so the room
+  // can't be derived from the department. Nullable; an admin fills it in.
+  labId String?
+  lab   AssetLocation? @relation(fields: [labId], references: [id], onDelete: SetNull)
+
+  // Self-referencing join tables
+  managedUsers ManagerUser[] @relation("ManagerRelation")
+  managers     ManagerUser[] @relation("UserRelation")
+
+  adminDepartments AdminDepartment[]
+
+  // Action Tracking
+  indentsCreated            Indent[]             @relation("IndentCreator")
+  indentsApproved           Indent[]             @relation("IndentApprover")
+  indentsManagerApproved    Indent[]             @relation("IndentManagerApprover")
+  indentsManagerBypassed    Indent[]             @relation("IndentManagerBypasser")
+  indentsTechApproved       Indent[]             @relation("IndentTechApprover")
+  indentsCeoApproved        Indent[]             @relation("IndentCeoApprover")
+  indentsPaid               Indent[]             @relation("IndentPayer")
+  indentsHandedOff          Indent[]             @relation("IndentPaymentHandoff")
+  indentRefundsUpdated      Indent[]             @relation("IndentRefundUpdater")
+  indentCustomsUpdated      Indent[]             @relation("IndentCustomsUpdater")
+  customsDutyPayments       CustomsDutyPayment[] @relation("CustomsDutyPayer")
+  // Per-vendor order money trail — procurement who handed it to finance, the
+  // finance user who paid it, and whoever last updated its refund.
+  vendorOrdersHandedOff     VendorOrder[]        @relation("VendorOrderHandoff")
+  vendorOrdersPaid          VendorOrder[]        @relation("VendorOrderPayer")
+  vendorOrdersOrdered       VendorOrder[]        @relation("VendorOrderOrderer")
+  vendorOrderRefundsUpdated VendorOrder[]        @relation("VendorOrderRefundUpdater")
+  quotationsSubmitted       Quotation[]          @relation("QuotationSubmitter")
+
+  requestsCreated  ComponentRequest[] @relation("RequestCreator")
+  requestsApproved ComponentRequest[] @relation("RequestApprover")
+  // Inventory clerks who handed over the stock — surfaced in the BOM
+  // Batches history drawer + per-line audit.
+  requestsIssued   ComponentRequest[] @relation("RequestIssuer")
+
+  // Responsibility Tracking
+  responsibleForRequests RequestResponsiblePerson[]
+  responsibleForIndents  IndentResponsiblePerson[]
+
+  extensionRequestsApproved ExtensionRequest[] @relation("ExtensionApprover")
+  approvalHistory           ApprovalHistory[]
+
+  notifications                Notification[]
+  feedbackSubmitted            Feedback[]              @relation("FeedbackAuthor")
+  // Subscriptions the finance head added + the ones they marked paid.
+  // Two relations so we can attribute creation vs payment separately.
+  subscriptionsCreated         Subscription[]          @relation("SubscriptionCreator")
+  subscriptionsPaid            Subscription[]          @relation("SubscriptionPayer")
+  depreciationEntriesPosted    DepreciationEntry[]     @relation("DepreciationPoster")
+  assetsDisposed               FixedAsset[]            @relation("AssetDisposer")
+  indentPaymentsAssigned       Indent[]                @relation("IndentPaymentAssignee")
+  indentPaymentsDelegated      Indent[]                @relation("IndentPaymentAssigner")
+  depreciationConfigChanges    DepreciationConfig[]    @relation("DepreciationConfigChanger")
+  inventoryEvents              InventoryEvent[]
+  // Inverse of InventoryItem.lastEditedBy — "what has this person changed".
+  editedInventoryItems         InventoryItem[]         @relation("InventoryItemLastEditedBy")
+  indentStatusChanges          IndentStatusLog[]       @relation("IndentStatusChanger")
+  custodianOf                  FixedAsset[]            @relation("AssetCustodian")
+  fixedAssetEvents             FixedAssetEvent[]       @relation("FixedAssetEventPerformer")
+  fixedAssetApprovalsRequested FixedAssetApproval[]    @relation("FixedAssetApprovalRequester")
+  fixedAssetApprovalsReviewed  FixedAssetApproval[]    @relation("FixedAssetApprovalReviewer")
+  fixedAssetMaintenance        FixedAssetMaintenance[] @relation("FixedAssetMaintenancePerformer")
+
+  vendorForms   VendorForm[]        @relation("VendorForms")
+  vendorEdits   VendorEditHistory[] @relation("VendorEdits")
+  uploadBatches UploadBatch[]       @relation("UploadBatches")
+  customColumns CustomColumn[]      @relation("CustomColumns")
+
+  // Comm System fields
+  isOnline      Boolean              @default(false)
+  lastSeen      DateTime             @default(now())
+  conversations ConversationMember[]
+  messagesSent  Message[]
+
+  platformCredentials PlatformCredential[] @relation("PlatformCredentialCreator")
+
+  // Asset intakes: who routed an asset-tagged line over from inventory, and
+  // who registered it into the fixed-asset register.
+  assetIntakesRouted   AssetIntake[] @relation("AssetIntakeRoutedBy")
+  assetIntakesReceived AssetIntake[] @relation("AssetIntakeReceivedBy")
+
+  // Login password-reset tokens issued for this user (forgot-password flow).
+  snapshotAudits      DatabaseSnapshotAudit[] @relation("UserSnapshotAudits")
+  passwordResetTokens PasswordResetToken[]    @relation("UserPasswordResetTokens")
+
+  // BOM Lists — the requester-side "build a batch of component requests in
+  // one go" feature. A user owns the lists they create AND can be tagged as
+  // a responsible person on someone else's list.
+  bomListsCreated          BomList[]                  @relation("BomListOwner")
+  bomListsResponsibleFor   BomListResponsiblePerson[]
+  // Back-relations for the new BOM approval lifecycle. Required by
+  // Prisma whenever a model has a named relation pointing back at User.
+  bomListsManagerApproved  BomList[]                  @relation("BomListManagerApprover")
+  bomListsRejected         BomList[]                  @relation("BomListRejecter")
+  bomListAuditEntries      BomListAuditEntry[]        @relation("BomListAuditPerformer")
+  bomListSnapshotsCaptured BomListVersionSnapshot[]   @relation("BomListSnapshotCapturer")
+
+  // Reversible deactivation. isActive=false retires the account (blocked from
+  // login, hidden from assignment dropdowns) but keeps the row + all history
+  // intact — distinct from deletedAt (permanent SUPER_ADMIN removal).
+  // deactivatedAt stamps when it was disabled; cleared on reactivation.
+  isActive      Boolean   @default(true)
+  deactivatedAt DateTime?
+
+  // Session kill-switch: any access/refresh token issued (iat) BEFORE this
+  // instant is rejected by the JWT strategy. Bumped on deactivate, delete, and
+  // password reset so those actions invalidate every existing session instantly
+  // and durably (survives restarts / multiple instances, unlike the in-memory
+  // logout revocation).
+  sessionsValidFrom DateTime @default(now())
+
+  // Read-only account: every non-GET request is refused, globally. Exists for
+  // shared lab-terminal logins — a screen in a room is used by whoever walks
+  // past, so it must not be able to raise or approve anything under a shared
+  // identity. Note the LAB *role* is not read-only on its own; this flag is
+  // what actually makes an account harmless.
+  isViewOnly Boolean @default(false)
+
+  // Brute-force lockout, per account (the per-IP throttle alone is bypassed by
+  // a distributed attacker). Cleared on a successful login.
+  failedLoginAttempts Int       @default(0)
+  lockedUntil         DateTime?
+  /// When the most recent failed login happened. Without it
+  /// `failedLoginAttempts` was a LIFETIME accumulator with no window: it is
+  /// only ever zeroed by a successful login or a password change, so once an
+  /// account had drifted to 10 failures over months, every subsequent typo
+  /// re-locked it for 15 minutes. Failures older than the window are now
+  /// ignored when counting.
+  lastFailedLoginAt   DateTime?
+
+  createdAt             DateTime           @default(now())
+  updatedAt             DateTime           @updatedAt
+  deletedAt             DateTime?
+  pushSubscriptions     PushSubscription[]
+  /// Settings changes this user made.
+  appSettingUpdates     AppSetting[]       @relation("AppSettingUpdatedBy")
+  /// Private notepad entries.
+  notes                 Note[]             @relation("UserNotes")
+  /// Payment receipts this user uploaded.
+  paymentReceiptUploads PaymentReceipt[]   @relation("PaymentReceiptUploads")
+  errorLogs             ErrorLog[]         @relation("ErrorLogUser")
+
+  @@index([departmentId])
+  @@index([deletedAt])
+  @@index([isActive])
+  // Declared to match the index the `20260902120000_user_lab` migration actually created.
+  // Prisma does NOT auto-index a foreign-key column, so that migration added
+  // one deliberately — but the model was never updated to say so, which is why
+  // `migrate diff` kept proposing to DROP it. Dropping it would have undone an
+  // applied migration; declaring it here resolves the drift in the direction
+  // that keeps the index. It also matters for `onDelete: SetNull`: deleting an
+  // AssetLocation has to find every referencing row, and without an index that
+  // is a sequential scan.
+  @@index([labId])
+  @@index([financePromotedById])
+}
+
+// Single-use, time-boxed token backing the login "forgot password" flow. The
+// raw token is emailed inside the reset link; only its hash is stored here, so
+// a DB leak can't be used to reset anyone's password. Consumed (usedAt set) on
+// a successful reset; expired/used rows are ignored.
+model PasswordResetToken {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation("UserPasswordResetTokens", fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+  // The reset-email cooldown filters (userId, createdAt) and the org-wide daily
+  // cap counts createdAt alone. Without these the cap degraded into a full scan
+  // of the table on every forgot-password call — on the one endpoint whose
+  // whole job is surviving a flood.
+  @@index([createdAt])
+  @@index([userId, createdAt])
+}
+
+// Durable token-revocation list backing logout. The auth service keeps an
+// in-memory Set for fast per-request checks and hydrates it from this table on
+// startup, so a "logged out" (or rotated) token stays dead across restarts —
+// the in-memory Set alone was lost on every restart. Rows are pruned once past
+// expiry (a revoked token is harmless after it would have expired anyway).
+// (Multi-instance would additionally need a shared cache; this app is single-
+// instance.)
+model RevokedToken {
+  jti       String   @id
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
+  /// AuthService syncs its in-memory revocation Set every 15s and asks only
+  /// for rows newer than its last sync. Without this that range predicate is
+  /// just a full scan with extra steps — which is what it used to be, with no
+  /// WHERE clause at all.
+  @@index([createdAt])
+}
+
+model AdminDepartment {
+  userId       String
+  departmentId String
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+
+  // Whether this assignment also covers everything nested under the
+  // department. Default true — that is what nesting is taken to mean — with
+  // the flag available to pin an assignment to exactly one department.
+  // Expanded once in the JWT strategy so every scoping call site inherits it.
+  includeSubDepartments Boolean @default(true)
+
+  @@id([userId, departmentId])
+  /// PK is (userId, departmentId); "who administers this department" cannot use it
+  @@index([departmentId])
+}
+
+model ManagerUser {
+  managerId String
+  userId    String
+  manager   User   @relation("ManagerRelation", fields: [managerId], references: [id], onDelete: Cascade)
+  user      User   @relation("UserRelation", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([managerId, userId])
+  /// PK is (managerId, userId); "who manages this user" cannot use it
+  @@index([userId])
+}
+
+model Project {
+  id       String  @id @default(uuid())
+  name     String
+  isActive Boolean @default(true)
+
+  indents        Indent[]
+  requests       ComponentRequest[]
+  inventoryLinks InventoryItemProject[]
+  bomLists       BomList[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Many-to-many tag of inventory items to projects.
+model InventoryItemProject {
+  inventoryItemId String
+  projectId       String
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  project         Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdAt       DateTime      @default(now())
+
+  /// How much of this item's stock is reserved for this project.
+  ///
+  /// This row used to be a pure TAG — "these resistors relate to IoT Research"
+  /// — with no quantity, which is why the old comment on
+  /// InventoryItem.projectLinks said tags "do not bind stock". They do now: a
+  /// project's allotment is a real reservation, and stock reserved for one
+  /// project cannot be issued to another.
+  ///
+  /// The unallotted pool is derived, never stored:
+  ///     unallotted = InventoryItem.stock - SUM(allottedQty for that item)
+  /// One number is the truth (stock) and the split is a breakdown of it, so
+  /// the two can't disagree the way two independently-updated counters would.
+  ///
+  /// Invariant, enforced in InventoryAllocationService and checkable in SQL:
+  ///     SUM(allottedQty) <= InventoryItem.stock, and every allottedQty >= 0.
+  ///
+  /// Rows that predate this column keep 0 — still tagged, nothing reserved —
+  /// so their full stock shows up as unallotted and waiting to be assigned.
+  /// Decimal(14,2) to match InventoryItem.stock exactly; a narrower type here
+  /// would silently round a split of a fractional stock figure.
+  allottedQty Decimal @default(0) @db.Decimal(14, 2)
+
+  /// Where THIS project's share of the item physically sits.
+  ///
+  /// The same part allotted to two projects can live in two places — a
+  /// project's stock gets moved to the bench or the rack that project works
+  /// from, so one location on InventoryItem cannot describe both.
+  ///
+  /// These OVERRIDE the item's own rackAddress / containerName / trayNumber
+  /// and are null by default, meaning "wherever the item says". So an
+  /// allotment made before this column existed, or one nobody has given a
+  /// separate home, keeps pointing at the item's location instead of
+  /// claiming the stock has no address. Resolve with
+  /// `allotment.rackAddress ?? item.rackAddress` — never treat null as blank.
+  ///
+  /// Deliberately three plain columns mirroring the item's, not a shared
+  /// Location table: the item's own fields are free text that inventory
+  /// types ("H2", "Watch Components -1", "12"), and a lookup table here
+  /// would force a vocabulary on one half of a pair that has none.
+  rackAddress   String?
+  containerName String?
+  trayNumber    String?
+
+  @@id([inventoryItemId, projectId])
+  @@index([projectId])
+  /// The Allot Items page lists "everything with something reserved", ordered
+  /// by item. Without this that tab scans every link row.
+  @@index([inventoryItemId, allottedQty])
+}
+
+model InventoryItem {
+  id           String            @id @default(uuid())
+  // Unique per department among LIVE rows, via the partial index
+  // `InventoryItem_name_department_live_key` — see the User.email note for why
+  // Prisma's `@unique` cannot express it. Keyed on lower(btrim(name)) and
+  // coalesce(departmentId, '') so that case, stray spaces and unassigned
+  // (shared) stock all collide the way `findItemNameClash` says they should.
+  //
+  // Created by 20260924100000, and AGAIN by 20261020130000 because production
+  // has the former recorded as applied while the index was never built — a
+  // migration marked applied is never retried, so the constraint had to be
+  // asked for a second time. If you change this definition, change it in both.
+  name         String
+  /// Derived: name + category + every custom-column value, normalised.
+  /// MAINTAINED BY DATABASE TRIGGER (see migration
+  /// 20260924090000_inventory_search_text) — never write it from application
+  /// code, or it will disagree with the rows it is supposed to describe.
+  searchText   String?
+  category     ComponentCategory
+  departmentId String?
+  // Restrict (not Cascade) — deleting a Department must NOT silently wipe every
+  // inventory item, stock-event log, custom-column value, and project link tied
+  // to it. The caller is forced to reassign items first.
+  department   Department?       @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  stock        Decimal           @db.Decimal(14, 2)
+  unit         String
+  status       InventoryStatus? // Computed: OUT_OF_STOCK / LOW_STOCK / AVAILABLE
+
+  rackAddress   String?
+  containerName String?
+  trayNumber    String?
+
+  // When true (the default), this item is visible org-wide. Inventory selectively
+  // sets `isShared = false` on items that should be restricted to the owning dept
+  // (typically specialised hardware: dev boards, lab tools, dept-specific kit).
+  isShared Boolean @default(true)
+
+  // Per-project reservations against this item's stock. One row per project
+  // that holds some of it, each carrying an allottedQty.
+  //
+  // These used to be categorisation-only tags that explicitly "did not bind
+  // stock". They bind it now: 10 pens can be split 2 / 3 / 1 across three
+  // projects with 4 left unallotted, and a request for one project cannot be
+  // issued out of another project's 2. See InventoryItemProject.allottedQty
+  // for the invariant and how the unallotted pool is derived.
+  projectLinks InventoryItemProject[]
+
+  requests                ComponentRequest[]
+  events                  InventoryEvent[]
+  customValues            CustomColumnValue[]
+  bomListItems            BomListItem[]
+  // Back-order indent items that replenish this inventory row. Used so the
+  // receive flow can match indent items back to their target by id (stable)
+  // instead of by name (breaks on rename).
+  replenishingIndentItems IndentItem[]        @relation("IndentItemReplenishes")
+
+  // Lifetime tracking
+  totalReceived Decimal @default(0) @db.Decimal(14, 2)
+  totalIssued   Decimal @default(0) @db.Decimal(14, 2)
+  totalReturned Decimal @default(0) @db.Decimal(14, 2)
+  totalDisposed Decimal @default(0) @db.Decimal(14, 2)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+  /// Set, together with deletedAt, when "Undo upload" took this row back.
+  ///
+  /// The owner's rule (28 Oct): an undone upload counts as never having
+  /// happened. Without a marker the undone row was indistinguishable from an
+  /// archived one, so the next upload of the same sheet was offered
+  /// "unarchive + add" against a row nobody ever meant to keep, and the
+  /// Archived items list filled with rows that were never really items.
+  /// findArchivedMatch, the Archived items list and every unarchive path skip
+  /// rows with this set. The live-name unique index only covers deletedAt IS
+  /// NULL, so the row never blocks a fresh item of the same name.
+  uploadUndoneAt DateTime?
+
+  /// When a PERSON last changed this item, and who.
+  ///
+  /// Deliberately not `updatedAt`. That moves on any write to the row, which
+  /// includes stock leaving on an issue and coming back on a return — so it
+  /// answers "did anything happen", not "did somebody change something". The
+  /// inventory desk needs the second question: what have people been editing.
+  ///
+  /// Set by the three routes where a person is typing: the inline / modal
+  /// edit, a custom-column value, and a manual stock adjustment. NOT set by
+  /// issue, return, receipt, merge or status recomputation — those are the
+  /// workflow moving stock, not somebody editing a record.
+  ///
+  /// Null means no hand edit has been recorded since the item was added. Not
+  /// backfilled: nothing in the database distinguishes a past hand edit from a
+  /// past issue, and copying updatedAt across would fill the column with
+  /// confident-looking values that are mostly wrong.
+  lastEditedAt   DateTime?
+  lastEditedById String?
+  lastEditedBy   User?     @relation("InventoryItemLastEditedBy", fields: [lastEditedById], references: [id], onDelete: SetNull)
+
+  @@index([deletedAt])
+  // Sorting and range-filtering the "Last Edited" column.
+  @@index([lastEditedAt])
+  // Composites for the hot inventory-list paths (previously only [deletedAt]
+  // existed): dept-scoped list sorted by newest, and dept + stock-status filter.
+  @@index([departmentId, createdAt])
+  @@index([departmentId, status])
+  @@index([lastEditedById])
+}
+
+model Indent {
+  id              String       @id @default(uuid())
+  // Uniqueness via partial index — see User.email note. `Indent_serialNo_live_key`.
+  //
+  // Soft-deleted indents do not block the index, but nothing reuses their
+  // serial either: generateSerial takes MAX() over every row including
+  // soft-deleted ones, deliberately, so a retired serial is never handed out
+  // twice. (This note used to claim the reverse.)
+  serialNo        String // Auto-generated IND-XXX (unique on live rows)
+  projectId       String?
+  project         Project?     @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  emergency       Boolean      @default(false)
+  // Required when `emergency` is true. Drives priority sorting + display in
+  // Finance and Procurement views so the team understands why this jumped the queue.
+  emergencyReason String?
+  grandTotal      Decimal      @db.Decimal(14, 2)
+  currency        String
+  status          IndentStatus @default(PENDING)
+
+  departmentId String
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+
+  createdById String
+  createdBy   User   @relation("IndentCreator", fields: [createdById], references: [id], onDelete: Restrict)
+
+  approvedById String?
+  approvedBy   User?     @relation("IndentApprover", fields: [approvedById], references: [id], onDelete: Restrict)
+  approvedAt   DateTime?
+
+  // Multi-stage approvals.
+  //
+  // Manager is the FIRST stage, and only bites when the department is set to
+  // MANAGER_REQUIRED. Under MANAGER_OPTIONAL a manager signing here is a
+  // complete approval on its own, and so is the admin's tech approval — the
+  // two stages are alternatives rather than a sequence.
+  managerApprovalStatus       ApprovalStatus      @default(PENDING)
+  managerApprovedById         String?
+  managerApprovedBy           User?               @relation("IndentManagerApprover", fields: [managerApprovedById], references: [id], onDelete: Restrict)
+  managerApprovedAt           DateTime?
+  /// Required when the manager REJECTS — mirrors techRejectionReason.
+  managerRejectionReason      String?
+  /// Set when the manager stage was passed over because the requester has no
+  /// manager at all. Without this an AND department would deadlock on a
+  /// signature nobody can give — which is exactly how production stalled.
+  /// Kept as a column rather than inferred so the audit trail still says so
+  /// years later, after reporting lines have changed.
+  managerApprovalSkipped      Boolean             @default(false)
+  /// Set when a department Admin was warned that the manager had not signed
+  /// and chose to go ahead. Deliberately NOT the same column as
+  /// `managerApprovalSkipped`: that one means nobody COULD have signed, this
+  /// one means somebody could and the admin proceeded regardless. Only the
+  /// second needs a name against it, and only the second is a decision anyone
+  /// might later be asked about.
+  managerApprovalBypassedById String?
+  managerApprovalBypassedBy   User?               @relation("IndentManagerBypasser", fields: [managerApprovalBypassedById], references: [id], onDelete: Restrict)
+  managerApprovalBypassedAt   DateTime?
+  /// Which department rule was in force when this indent's department
+  /// sign-off was decided — settled or turned down at the manager/tech stage.
+  ///
+  /// `Department.indentApprovalMode` is read live at every signature and a
+  /// department can be switched at any time, so the department's mode TODAY
+  /// is not evidence of what was required of this indent. Written once, the
+  /// first time the rule actually bites, and never updated afterwards.
+  ///
+  /// Null means one of two things, both honest: the department stage has not
+  /// been decided yet, or the indent predates this column. It is deliberately
+  /// NOT back-filled from the department's current mode — that would be a
+  /// guess wearing the clothes of a record.
+  approvalModeApplied         IndentApprovalMode?
+
+  techApprovalStatus   ApprovalStatus @default(PENDING)
+  techApprovedById     String?
+  techApprovedBy       User?          @relation("IndentTechApprover", fields: [techApprovedById], references: [id], onDelete: Restrict)
+  techApprovedAt       DateTime?
+  // Snapshot of grandTotal at the time tech approved. If procurement re-quotes
+  // and the new grandTotal differs, the PO-sourcing gate resets this approval
+  // so tech has to explicitly OK the firm price. Nullable for pre-existing rows.
+  techApprovedAtAmount Decimal?       @db.Decimal(14, 2)
+  // Required when the tech approver REJECTS — shown to the creator inline and in the rejection notification.
+  techRejectionReason  String?
+
+  ceoApprovalStatus   ApprovalStatus @default(PENDING)
+  ceoApprovedById     String?
+  ceoApprovedBy       User?          @relation("IndentCeoApprover", fields: [ceoApprovedById], references: [id], onDelete: Restrict)
+  ceoApprovedAt       DateTime?
+  // Same snapshot pattern for CEO. Auto-stamp at creation leaves this null;
+  // the gate treats null as "no real approval at this price" and re-asks.
+  ceoApprovedAtAmount Decimal?       @db.Decimal(14, 2)
+  // Required when the CEO REJECTS — same as above.
+  ceoRejectionReason  String?
+
+  // Procurement tracking
+  vendorName              String?
+  vendorContact           String?
+  expectedDeliveryDate    DateTime?
+  // Whether the vendor gave a specific delivery TIME (true) or just a date
+  // (false). When false, the frontend renders just "5 Jun 2026". When true,
+  // it renders "5 Jun 2026, 3:00 pm". Without this flag, a date-only ETA
+  // gets displayed as "5:30 am" in IST because midnight-UTC ≠ midnight-IST.
+  expectedDeliveryHasTime Boolean   @default(false)
+  actualDeliveryDate      DateTime?
+  currentHolder           String? // "Admin", "Procurement", "Finance", "Vendor: TI", etc.
+  holderSince             DateTime?
+
+  // ---- Payment delegation ----
+  // Which Associate Finance user is responsible for actually paying this one.
+  //
+  // Finance triages the AWAITING_PAYMENT queue and hands individual indents to
+  // an AF; the AF can then mark ONLY what has been handed to them. Without an
+  // assignment an AF sees the queue but can pay nothing, which is what keeps
+  // "AF can pay" from meaning "AF can pay anything".
+  //
+  // Assigned per INDENT rather than per VendorOrder deliberately: payment
+  // happens both per-vendor (markVendorOrderPaid) and at indent level
+  // (markPaid), and delegating the indent covers both without having to keep
+  // two assignment sets in step.
+  paymentAssigneeId   String?
+  paymentAssignee     User?     @relation("IndentPaymentAssignee", fields: [paymentAssigneeId], references: [id], onDelete: SetNull)
+  paymentAssignedById String?
+  paymentAssignedBy   User?     @relation("IndentPaymentAssigner", fields: [paymentAssignedById], references: [id], onDelete: SetNull)
+  paymentAssignedAt   DateTime?
+  cancellationReason  String?
+
+  // Procurement → Finance handoff. Filled when procurement transitions
+  // the indent from READY_FOR_PAYMENT to AWAITING_PAYMENT. Tells finance
+  // HOW to pay (online portal / wire / cheque / cash) and any banking
+  // details (account/IFSC for wires, portal login hint, etc.) the vendor
+  // shared with procurement.
+  paymentMethod      String? // 'ONLINE' | 'WIRE_TRANSFER' | 'CHEQUE' | 'CASH' | 'OTHER'
+  paymentMethodNotes String? // Free-form: account number, IFSC, portal URL, vendor invoice ref…
+  paymentHandoffById String?
+  paymentHandoffBy   User?     @relation("IndentPaymentHandoff", fields: [paymentHandoffById], references: [id], onDelete: Restrict)
+  paymentHandoffAt   DateTime?
+
+  // Finance "Mark as Paid" — recorded when status transitions to PAYMENT_DONE.
+  paymentTransactionId String?
+  paymentReceiptPath   String? // relative path under /uploads/payment-receipts/...
+  paidAt               DateTime?
+  paidById             String?
+  paidBy               User?     @relation("IndentPayer", fields: [paidById], references: [id], onDelete: Restrict)
+
+  // Refund tracking — set when a paid indent is cancelled. The indent
+  // moves to CANCELLED status but refundStatus tracks whether the money
+  // came back. PENDING/DISPUTED are the "actively chasing" states that
+  // count in the sidebar badge; RECEIVED/WRITE_OFF are terminal.
+  // Expected vs received amounts are separate so partial refunds (vendor
+  // kept a restocking fee) get flagged as shortfalls in the UI.
+  refundStatus         RefundStatus @default(NONE)
+  refundExpectedDate   DateTime?
+  refundExpectedAmount Decimal?     @db.Decimal(14, 2)
+  refundReceivedDate   DateTime?
+  refundReceivedAmount Decimal?     @db.Decimal(14, 2)
+  refundTransactionId  String? // vendor txn ref / our bank credit ref
+  refundReceiptPath    String? // PDF/image proof of refund — vendor's confirmation
+  // email, bank credit screenshot, etc. Relative path
+  // under /uploads/refund-receipts/...
+  refundNotes          String?
+  refundUpdatedById    String?
+  refundUpdatedBy      User?        @relation("IndentRefundUpdater", fields: [refundUpdatedById], references: [id], onDelete: Restrict)
+  refundUpdatedAt      DateTime?
+
+  // Customs clearance — applies to any indent once IN_TRANSIT
+  // (currency-agnostic). Procurement records these while the indent
+  // STAYS in IN_TRANSIT (no status change); regular users just see a
+  // "Customs clearance" label. The duty itself is paid by Finance via the
+  // CustomsDutyPayment child model (internal + international rows).
+  customsDocumentationNotes    String?
+  customsDeliveryOrderChaNotes String? // CHA (Custom House Agent) slip — free text
+  customsDutyAwb               String? // Airway bill no. the duty is raised against
+  customsDutyShippingAgent     String?
+  customsDutyShippingBill      String?
+  customsUpdatedById           String?
+  customsUpdatedBy             User?                @relation("IndentCustomsUpdater", fields: [customsUpdatedById], references: [id], onDelete: Restrict)
+  customsUpdatedAt             DateTime?
+  customsDutyPayments          CustomsDutyPayment[]
+
+  items              IndentItem[]
+  responsiblePersons IndentResponsiblePerson[]
+  inventoryEvents    InventoryEvent[]
+  statusLogs         IndentStatusLog[]
+  vendorAllocations  VendorAllocation[]
+  assetIntakes       AssetIntake[]
+  // One per vendor in the (active) quotation — the real payment/refund unit.
+  // The indent's own payment* / refund* scalars are the legacy single-payment
+  // fields, kept during rollout; new money flows live on these rows.
+  vendorOrders       VendorOrder[]
+  // Procurement's working version of the indent. The Indent itself stays as
+  // the user's original request (immutable after creation); the Quotation is
+  // where procurement edits qty/unitAmount and adds vendor allocations.
+  quotations         Quotation[]
+
+  // Back-order tracking — set true when this indent was auto-raised to cover the
+  // shortfall on one or more partial component-request issues.
+  isAutoRaised         Boolean            @default(false)
+  backorderForRequests ComponentRequest[] @relation("BackorderRequests")
+
+  // Back-reference — set when this indent was spawned by a BomList submit
+  // to cover the procurement-bucket lines (out-of-stock inventory items +
+  // user-typed custom items). Lets us show "from BOM-XXX" chips on the
+  // procurement queue and click-through to the source BOM.
+  bomListId String?
+  bomList   BomList? @relation(fields: [bomListId], references: [id], onDelete: SetNull)
+
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  deletedAt       DateTime?
+  /// Proofs of payment for the indent-level payment.
+  paymentReceipts PaymentReceipt[] @relation("IndentPaymentReceipts")
+
+  @@index([managerApprovedById])
+  @@index([managerApprovalBypassedById])
+  @@index([status])
+  @@index([projectId])
+  @@index([createdById])
+  @@index([departmentId])
+  @@index([departmentId, status, createdAt(sort: Desc)])
+  // Newest-first list pages: "my indents" and the unfiltered list Finance and
+  // the super admin see. Lets Postgres stop after one page instead of sorting
+  // every matching row (migration 20261023120000_list_indexes).
+  @@index([createdById, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  @@index([bomListId])
+  @@index([deletedAt])
+  // The AF's own payment queue: "what has been handed to me".
+  @@index([paymentAssigneeId, status])
+  @@index([approvedById])
+  @@index([ceoApprovedById])
+  @@index([customsUpdatedById])
+  @@index([paidById])
+  @@index([paymentAssignedById])
+  @@index([paymentHandoffById])
+  @@index([refundUpdatedById])
+  @@index([techApprovedById])
+}
+
+model IndentStatusLog {
+  id          String        @id @default(uuid())
+  indentId    String
+  indent      Indent        @relation(fields: [indentId], references: [id], onDelete: Cascade)
+  fromStatus  IndentStatus?
+  toStatus    IndentStatus
+  changedById String
+  changedBy   User          @relation("IndentStatusChanger", fields: [changedById], references: [id], onDelete: Restrict)
+  notes       String?
+  createdAt   DateTime      @default(now())
+
+  @@index([indentId])
+  @@index([changedById])
+  /// the dashboards' activity feed: newest status changes across all indents
+  @@index([createdAt(sort: Desc)])
+}
+
+// One row per customs-duty purchase on an international indent. Procurement
+// raises INTERNAL + INTERNATIONAL rows; Finance pays each (txn id + receipt)
+// from the Customs-duty queue. The parent indent stays IN_TRANSIT throughout
+// — this mirrors the refund pattern (a money event without a status machine).
+model CustomsDutyPayment {
+  id            String            @id @default(uuid())
+  indentId      String
+  indent        Indent            @relation(fields: [indentId], references: [id], onDelete: Cascade)
+  kind          CustomsDutyKind
+  amount        Decimal           @db.Decimal(14, 2)
+  currency      String            @default("INR")
+  status        CustomsDutyStatus @default(PENDING)
+  // Finance "mark paid" — mirrors the indent payment fields.
+  transactionId String?
+  receiptPath   String? // relative path under /uploads/customs-duty-receipts/...
+  paidById      String?
+  paidBy        User?             @relation("CustomsDutyPayer", fields: [paidById], references: [id], onDelete: Restrict)
+  paidAt        DateTime?
+  notes         String?
+  createdById   String? // procurement user who raised the duty row
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  @@index([indentId])
+  @@index([status])
+  @@index([paidById])
+}
+
+model IndentItem {
+  id                 String            @id @default(uuid())
+  indentId           String
+  indent             Indent            @relation(fields: [indentId], references: [id], onDelete: Cascade)
+  name               String
+  description        String?
+  partNumber         String?
+  qty                Decimal           @db.Decimal(14, 2)
+  // Snapshot of qty at indent creation — never updated. Used so the original
+  // indenter knows what they originally asked for vs what procurement ended
+  // up buying. Drives the "you can claim up to N from this received indent"
+  // panel on the component-request form. Nullable for legacy rows pre-feature.
+  originalQty        Decimal?          @db.Decimal(14, 2)
+  // How much of the received qty is reserved for the original requester.
+  // Set at Finalise time when procurement over-orders (e.g. user asked for 5,
+  // procurement orders 50 to stock up — assignedToUserQty=5 means only 5 sits
+  // in the requester's claim balance; the remaining 45 lands in general
+  // inventory available to anyone). Null = "all for requester" (default).
+  assignedToUserQty  Decimal?          @db.Decimal(14, 2)
+  unit               String
+  unitAmount         Decimal           @db.Decimal(14, 2)
+  // Snapshot of unitAmount at indent creation — paired with originalQty so
+  // the original line total is reconstructible. Lets the Initial Request
+  // callout show what was first asked for vs the quotation that procurement
+  // arrived at after negotiating with vendors.
+  originalUnitAmount Decimal?          @db.Decimal(14, 2)
+  currency           String
+  url                String
+  purpose            String
+  total              Decimal           @db.Decimal(14, 2) // Computed value (qty * unitAmount)
+  // Drives whether the indent needs tech approval (see CategorySetting.needsApproval).
+  category           ComponentCategory @default(ELECTRONICS_GENERAL_ACCESSORIES)
+
+  // Per-line approval verdict at the indent's tech/CEO review — same semantics
+  // as BomListItem.reviewStatus. The approver ticks lines in the BOM slip and
+  // approves/rejects the subset; on "approve & advance" the REJECTED lines are
+  // dropped and grandTotal recomputes from the survivors. reviewNote carries
+  // the rejection reason back to the requester. Only meaningful in the indent's
+  // initial approval window (PENDING, no vendor allocations yet).
+  reviewStatus BomLineReviewStatus @default(PENDING)
+  reviewNote   String?
+
+  vendorAllocations VendorAllocation[]
+  quotationLines    QuotationItem[]
+  assetIntakes      AssetIntake[]
+
+  // Stable FK back to the inventory item this line replenishes. Set
+  // automatically when the indent is auto-raised as a back-order from a
+  // partial issue (so the receive flow can match by id, not name —
+  // which breaks the moment anyone renames the item between issue and
+  // receive). Nullable because manually-typed indents legitimately have
+  // no inventory match yet — the item gets created on first receive.
+  inventoryItemId String?
+  inventoryItem   InventoryItem? @relation("IndentItemReplenishes", fields: [inventoryItemId], references: [id], onDelete: SetNull)
+
+  // Issue-requests auto-spawned (one per line) when this line's BOM indent is
+  // received into inventory — the "issue the procured component to the
+  // requester" step that closes a BOM out. Empty for non-BOM indent lines.
+  spawnedIssueRequests ComponentRequest[] @relation("IssueRequestSource")
+
+  /// One optional photo or short video of the thing being asked for — the
+  /// label on the part, the broken component, the shelf it goes on.
+  ///
+  /// Per LINE, not per indent: one indent routinely lists several unrelated
+  /// parts, and a single photo for the lot would be ambiguous about which item
+  /// it shows. Procurement reads these while sourcing, where "which one is
+  /// this?" is exactly the question.
+  ///
+  /// Path is relative to the uploads volume; mime drives how it is served
+  /// back. Same shape as ComponentRequest.attachmentPath/attachmentMime.
+  attachmentPath String?
+  attachmentMime String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([inventoryItemId])
+  /// every indent list page and every detail open loads lines by indent
+  @@index([indentId])
+}
+
+// Per-category configuration. Drives whether an indent containing items of this
+// category triggers tech approval. Editable from the inventory Table Settings UI.
+model CategorySetting {
+  category      ComponentCategory @id
+  needsApproval Boolean           @default(false)
+  updatedAt     DateTime          @updatedAt
+}
+
+model ComponentRequest {
+  id               String        @id @default(uuid())
+  // Uniqueness via partial index — see User.email note.
+  // `ComponentRequest_serialNo_live_key`.
+  serialNo         String // Auto-generated REQ-XXX (unique on live rows)
+  inventoryItemId  String
+  inventoryItem    InventoryItem @relation(fields: [inventoryItemId], references: [id])
+  qtyRequested     Decimal       @db.Decimal(14, 2)
+  qtyIssued        Decimal?      @db.Decimal(14, 2)
+  /// How much of `qtyIssued` came off the project's own allotment rather than
+  /// the unallotted pool. A request draws on its project's tag first and the
+  /// free pool after, so the two halves have to be told apart to put each back
+  /// where it came from on a return — crediting all of it to the tag would
+  /// quietly grow the reservation every time something was borrowed and
+  /// returned. Null for rows issued before this was tracked.
+  qtyFromAllotment Decimal?      @db.Decimal(14, 2)
+  projectId        String?
+  project          Project?      @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  nature           Nature
+  durationValue    Int
+  durationUnit     DurationUnit
+  status           RequestStatus @default(PENDING)
+
+  departmentId String
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+
+  // Room this request was raised for — a SNAPSHOT of the requester's room at
+  // creation, not a live read of it. The slip is a historical document, so a
+  // person changing desks must not rewrite where their old requests went.
+  // (Lab Items deliberately does the opposite and reads the holder's current
+  // room, because a stock-take wants the item's location now.)
+  labId String?
+  lab   AssetLocation? @relation(fields: [labId], references: [id], onDelete: SetNull)
+
+  createdById String
+  createdBy   User   @relation("RequestCreator", fields: [createdById], references: [id], onDelete: Restrict)
+
+  approvedById    String?
+  approvedBy      User?     @relation("RequestApprover", fields: [approvedById], references: [id], onDelete: Restrict)
+  approvedAt      DateTime?
+  // Required when the manager REJECTS — shown to the requester inline and in the rejection notification.
+  rejectionReason String?
+
+  dueDate           DateTime?
+  issuedAt          DateTime?
+  // Inventory clerk who handed over the stock. Used by the BOM Batches
+  // history drawer ("Issued 4 on {date} by {clerk}") and any future
+  // per-issuance audit. Nullable so legacy rows (issued before this field
+  // existed) don't break, and so YET_TO_ISSUE / queued rows can leave it
+  // unset until the actual hand-over happens.
+  issuedById        String?
+  issuedBy          User?     @relation("RequestIssuer", fields: [issuedById], references: [id], onDelete: SetNull)
+  // Free-text name of the person the stock was physically handed to. Editable
+  // inline on the Issue Slips page; nullable so legacy/queued rows read back
+  // cleanly. Surfaced on the issue-slip PDF/export.
+  issuedToName      String?
+  issuedConfirmedAt DateTime?
+  returnedAt        DateTime?
+
+  /// The condition the HOLDER declared when they started the return
+  /// ("Working", "Not Working", "Damaged", "Used" — see CONDITION_OPTIONS on
+  /// My Components). Distinct from ReturnRecord.condition, which is what the
+  /// inventory clerk recorded when they accepted the item back.
+  ///
+  /// Those two are not the same claim and both matter: the holder's is a
+  /// declaration made before anyone inspected the item, the clerk's is the
+  /// finding. initiateReturn already accepted this value and then dropped it
+  /// on the floor — the returns desk was asked to confirm a return with no
+  /// idea what the borrower had said about the item's state.
+  returnCondition String?
+
+  // One image or short video the requester attached to show what they mean —
+  // a photo of the damaged part, the label on the component, the empty shelf.
+  // Path is relative to the uploads volume; mime drives how it is served back.
+  // Same shape as Feedback.attachmentPath/attachmentMime.
+  attachmentPath String?
+  attachmentMime String?
+
+  // Disposition tracking
+  disposition      ItemDisposition?
+  dispositionDate  DateTime?
+  dispositionNotes String?
+
+  responsiblePersons RequestResponsiblePerson[]
+  returnRecord       ReturnRecord?
+  extensionRequests  ExtensionRequest[]
+  inventoryEvents    InventoryEvent[]
+
+  // Partial fulfilment — when inventory issued less than qtyRequested, the
+  // shortfall is tracked here and an auto-raised indent fills the gap.
+  qtyShortfall      Decimal @default(0) @db.Decimal(14, 2)
+  backorderIndentId String?
+  backorderIndent   Indent? @relation("BackorderRequests", fields: [backorderIndentId], references: [id], onDelete: SetNull)
+
+  // Back-reference: set when this request was spawned as part of a BomList
+  // submission. Lets us render "from BOM-005" chips on the requester's I/P
+  // Requests page and group rows by BOM on the inventory-clerk queue.
+  bomListId String?
+  bomList   BomList? @relation(fields: [bomListId], references: [id], onDelete: SetNull)
+
+  // Set when this request was auto-spawned (APPROVED) by BomFulfillment to
+  // physically issue a PROCURED BOM line to the requester — i.e. the BOM's
+  // indent landed in inventory and each received line spawns one issue-request
+  // that the clerk hands over (→ IN_USE). Distinguishes these from the
+  // route-time in-stock requests (which carry the same bomListId) and is the
+  // idempotency key for the spawn (one issue-request per indent line, ever).
+  sourceIndentItemId String?
+  sourceIndentItem   IndentItem? @relation("IssueRequestSource", fields: [sourceIndentItemId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([status])
+  // Composite index for the every-minute overdue sweep
+  // (where status=IN_USE and dueDate < now) — see OverdueCheckerService.
+  @@index([status, dueDate])
+  @@index([inventoryItemId])
+  @@index([departmentId])
+  @@index([createdById])
+  @@index([departmentId, status])
+  // Newest-first list pages: the department view, "my requests" and the status
+  // tabs each filter on one column and sort by createdAt desc
+  // (migration 20261023120000_list_indexes).
+  @@index([departmentId, createdAt(sort: Desc)])
+  @@index([createdById, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@index([backorderIndentId])
+  @@index([bomListId])
+  @@index([sourceIndentItemId])
+  @@index([deletedAt])
+  // Declared to match the index the `20260902130000_request_lab` migration actually created.
+  // Prisma does NOT auto-index a foreign-key column, so that migration added
+  // one deliberately — but the model was never updated to say so, which is why
+  // `migrate diff` kept proposing to DROP it. Dropping it would have undone an
+  // applied migration; declaring it here resolves the drift in the direction
+  // that keeps the index. It also matters for `onDelete: SetNull`: deleting an
+  // AssetLocation has to find every referencing row, and without an index that
+  // is a sequential scan.
+  @@index([labId])
+  /// the project filter on the requests list
+  @@index([projectId])
+  @@index([approvedById])
+  @@index([issuedById])
+}
+
+model RequestResponsiblePerson {
+  requestId String
+  userId    String
+  request   ComponentRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([requestId, userId])
+  /// The composite PK starts with requestId, so it cannot serve a lookup by
+  /// user — which is exactly what every `createdByMe` query does (My
+  /// Components, I/P Requests, the personal dashboards) via
+  /// `responsiblePersons: { some: { userId } }`.
+  @@index([userId])
+}
+
+model IndentResponsiblePerson {
+  indentId String
+  userId   String
+  indent   Indent @relation(fields: [indentId], references: [id], onDelete: Cascade)
+  user     User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([indentId, userId])
+  /// See RequestResponsiblePerson — same reason, same query shape.
+  @@index([userId])
+}
+
+model ReturnRecord {
+  id                 String           @id @default(uuid())
+  componentRequestId String           @unique
+  componentRequest   ComponentRequest @relation(fields: [componentRequestId], references: [id], onDelete: Cascade)
+  returnedDate       DateTime
+  condition          String
+  notes              String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model ExtensionRequest {
+  id                 String           @id @default(uuid())
+  componentRequestId String
+  componentRequest   ComponentRequest @relation(fields: [componentRequestId], references: [id], onDelete: Cascade)
+  newNature          Nature
+  newDurationValue   Int
+  newDurationUnit    DurationUnit
+  reason             String
+  status             RequestStatus    @default(PENDING)
+
+  approvedById String?
+  approvedBy   User?   @relation("ExtensionApprover", fields: [approvedById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  /// extensions are fetched per request
+  @@index([componentRequestId])
+  @@index([approvedById])
+}
+
+model Notification {
+  id                String           @id @default(uuid())
+  userId            String
+  user              User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type              NotificationType
+  title             String
+  message           String
+  isRead            Boolean          @default(false)
+  relatedEntityId   String?
+  relatedEntityType String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([isRead])
+  @@index([userId, isRead, createdAt(sort: Desc)])
+}
+
+model ApprovalHistory {
+  id            String  @id @default(uuid())
+  entityType    String // e.g., 'INDENT', 'REQUEST', 'EXTENSION'
+  entityId      String
+  action        String // e.g., 'APPROVED', 'REJECTED'
+  // Nullable: automated/system actions (e.g. the every-minute overdue sweep
+  // in OverdueCheckerService) have no human performer. Every human-driven
+  // caller still passes a real user id; readers already null-safe this
+  // (`performedBy?.name || 'Unknown'`).
+  performedById String?
+  performedBy   User?   @relation(fields: [performedById], references: [id])
+  notes         String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  /// Every audit reader looks the same way up: all rows for one entity, newest
+  /// first (the request Track modal, the indent audit tab). Without this the
+  /// table was full-scanned on every open — fine at a few thousand rows, not at
+  /// the rate an audit trail grows. Includes createdAt so the sort is served too.
+  @@index([entityType, entityId, createdAt(sort: Desc)])
+  @@index([performedById])
+}
+
+// ============== FIXED ASSET TRACKING =================
+
+// Tangible vs Intangible — drives the dashboard breakdown tile + lets
+// finance group software licenses / patents / goodwill ("intangible")
+// separately from machinery / furniture ("tangible").
+enum FixedAssetType {
+  TANGIBLE
+  INTANGIBLE
+}
+
+// Depreciation method controls how accumulated depreciation is computed each
+// period. Set per-asset (or inherited from CategoryDepreciationDefault).
+//
+//   - STRAIGHT_LINE       : (cost − salvage) / usefulLife, equal per period
+//   - DECLINING_BALANCE   : current book × fixed rate, faster early years
+//                           (rate is derived from useful life: 1 / lifeYears)
+//   - DOUBLE_DECLINING    : same as declining-balance but with 2× rate
+//   - WRITTEN_DOWN_VALUE  : Indian Companies Act 2013 default — same math as
+//                           DECLINING_BALANCE but rate is computed from
+//                           Schedule II useful-life tables. Aliased so
+//                           accountants familiar with the WDV term aren't
+//                           confused.
+//   - NONE                : never depreciate (land, fully-depreciated assets,
+//                           low-value items written off at purchase).
+enum DepreciationMethod {
+  STRAIGHT_LINE
+  DECLINING_BALANCE
+  DOUBLE_DECLINING
+  WRITTEN_DOWN_VALUE
+  NONE
+}
+
+// Ownership signal — is this asset wholly ours, or shared with a sister
+// company / partner? The user said: "we have 2-3 companies under one and
+// some parallel here — so we need to know what is our own and what is a
+// shared asset." Independent of which company OWNS it (companyId).
+enum AssetOwnership {
+  OWNED
+  SHARED
+}
+
+// Companies the org operates through. The user has 2–3 sibling
+// entities; each fixed asset belongs to exactly one. Kept lightweight —
+// SUPER_ADMIN can add/edit these from a small management page.
+model Company {
+  id          String       @id @default(uuid())
+  name        String       @unique
+  code        String?      @unique // short label / GST registration / etc, optional
+  // True when the company is owned by us (the operating org). When false,
+  // it's a sister / partner entity we share assets with. Used to compute
+  // the "ours vs partner" split on the asset dashboard.
+  isOwn       Boolean      @default(true)
+  description String?
+  fixedAssets FixedAsset[]
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+}
+
+enum AssetIntakeStatus {
+  PENDING
+  RECEIVED
+}
+
+/// A capital item that inventory received from a procurement indent and routed
+/// to Finance instead of shelving it as consumable stock.
+///
+/// Why a table rather than a status on the indent line: the handoff is between
+/// two roles with different jobs. Inventory knows a delivered line is a piece of
+/// equipment, not a consumable; Finance decides its category, custodian,
+/// company, depreciation and asset tag. This row is the queue between them, and
+/// it keeps the audit trail of who routed what and who registered it.
+///
+/// The line's commercial facts (name, qty, unit value, currency) are SNAPSHOT
+/// here rather than read through `indentItem` on display, so the queue still
+/// reads correctly if the indent line is later edited or removed. `indentItemId`
+/// is therefore nullable with SET NULL — the same reasoning as
+/// `ComponentRequest.sourceIndentItemId`, and a deliberate choice after
+/// QuotationItem/VendorAllocation's ON DELETE CASCADE turned out to be able to
+/// silently destroy procurement's work.
+model AssetIntake {
+  id     String            @id @default(uuid())
+  status AssetIntakeStatus @default(PENDING)
+
+  /// Snapshot of the received line, so the queue is readable independently of
+  /// the indent it came from.
+  name      String
+  qty       Int
+  unitValue Decimal? @db.Decimal(14, 2)
+  currency  String?
+
+  departmentId String
+  department   Department @relation(fields: [departmentId], references: [id])
+
+  /// Restrict, not Cascade: an intake is a financial record of goods received.
+  /// deleteIndent only permits PENDING/APPROVED indents and intakes only exist
+  /// once an indent is RECEIVED, so this never blocks a legitimate delete — it
+  /// just refuses to let the trail be erased.
+  indentId       String
+  indent         Indent      @relation(fields: [indentId], references: [id], onDelete: Restrict)
+  indentSerialNo String
+  indentItemId   String?
+  indentItem     IndentItem? @relation(fields: [indentItemId], references: [id], onDelete: SetNull)
+
+  routedById String
+  routedBy   User   @relation("AssetIntakeRoutedBy", fields: [routedById], references: [id], onDelete: Restrict)
+
+  receivedById String?
+  receivedBy   User?     @relation("AssetIntakeReceivedBy", fields: [receivedById], references: [id], onDelete: SetNull)
+  receivedAt   DateTime?
+
+  /// FixedAsset ids created when this intake was registered — one per unit.
+  /// Plain string array rather than a relation: the assets stand on their own
+  /// once created and must survive this row being archived.
+  createdAssetIds String[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  /// The queue read: PENDING rows oldest-first.
+  @@index([status, createdAt])
+  @@index([indentId])
+  /// intakes are fetched per indent item
+  @@index([indentItemId])
+  @@index([departmentId])
+  @@index([receivedById])
+  @@index([routedById])
+}
+
+model FixedAsset {
+  id             String         @id @default(uuid())
+  assetTag       String         @unique
+  name           String
+  description    String?
+  category       AssetCategory
+  // Tangible (physical) vs Intangible (software licenses, patents,
+  // goodwill, trademarks). Defaults to TANGIBLE because most lab assets
+  // are physical — intangibles need to be opted-in.
+  assetType      FixedAssetType @default(TANGIBLE)
+  departmentId   String
+  department     Department     @relation(fields: [departmentId], references: [id])
+  // Which company holds title to this asset. Optional only because
+  // we'll backfill existing rows on first migration — after that, new
+  // entries always carry a company. Sister-entity sharing is captured
+  // via `ownership` (OWNED vs SHARED) independently.
+  companyId      String?
+  company        Company?       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  ownership      AssetOwnership @default(OWNED)
+  location       String
+  // Managed-lab link (FK to AssetLocation) — the source of truth for which
+  // physical lab/cabin the asset sits in. `location` above is kept as a
+  // denormalized snapshot of the lab's name (synced on write) for CSV/history
+  // + a fallback; primary display reads locationRef.name so renames propagate.
+  locationId     String?
+  locationRef    AssetLocation? @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  // Optional FK to a User — used when the custodian is a system user.
+  custodianId    String?
+  custodian      User?          @relation("AssetCustodian", fields: [custodianId], references: [id])
+  // Free-form label used when the custodian is not a user (e.g.
+  // "Reception", "Common / General"). Exactly one of custodianId or
+  // custodianLabel is meaningful at a time — UI enforces, DB allows
+  // either to be set independently for flexibility.
+  custodianLabel String?
+  condition      AssetCondition @default(WORKING)
+  pictures       String[]
+  // Asset videos. Separate from pictures because the gallery viewer
+  // treats them differently (HTML5 <video>), the MIME whitelist /
+  // size cap on the upload endpoint is bigger, and a finance report
+  // counting "photo evidence" should not double-count video files.
+  videos         String[]
+  remarks        String?
+
+  // Financial value. `purchaseValue` is the historical cost at acquisition
+  // (immutable once set, used by finance for depreciation start). `currentValue`
+  // is the present book value (depreciable / re-valuable). Both nullable
+  // because legacy rows + small-ticket items don't always have a recorded
+  // value. `purchaseDate` is the acquisition date — distinct from createdAt
+  // (which is when the record was first entered in the system).
+  purchaseValue Decimal? @db.Decimal(14, 2)
+  currentValue  Decimal? @db.Decimal(14, 2)
+
+  // ---- Disposal ----
+  // Set when the asset is sold, scrapped or written off. Depreciation stops
+  // from this point: the posting job excludes disposed assets, which it
+  // previously did NOT — a scrapped asset kept accruing a monthly charge until
+  // it ground down to salvage value.
+  //
+  // The book value at the moment of disposal is SNAPSHOT rather than derived,
+  // because `currentValue` can move afterwards (a correction, a re-posting)
+  // and the gain/loss your accountant reported must not silently change with
+  // it. gainLoss = proceeds - bookValueAtDisposal: positive is a gain on
+  // disposal, negative a loss, and 0 proceeds is the scrapped case.
+  disposedAt        DateTime?
+  disposedById      String?
+  disposedBy        User?     @relation("AssetDisposer", fields: [disposedById], references: [id], onDelete: SetNull)
+  disposalProceeds  Decimal?  @db.Decimal(14, 2)
+  disposalBookValue Decimal?  @db.Decimal(14, 2)
+  disposalGainLoss  Decimal?  @db.Decimal(14, 2)
+  disposalNote      String?
+  purchaseDate      DateTime?
+
+  // Depreciation tracking. `currentValue` above is auto-computed by the
+  // monthly depreciation cron when these fields are set — Finance no longer
+  // edits it directly. All four are optional so legacy rows + low-value
+  // assets (where Finance writes off at purchase) can opt out by leaving
+  // method = NONE or all fields blank.
+  //
+  //   - usefulLifeMonths       : total expected depreciation period. Indian
+  //                              Companies Act Schedule II commonly: computers
+  //                              36, furniture 120, lab equipment 60 (years
+  //                              × 12). Per-category defaults in
+  //                              CategoryDepreciationDefault.
+  //   - salvageValue           : residual at end-of-life. Often 0 or 5% of
+  //                              purchase. Asset never depreciates below this.
+  //   - depreciationMethod     : STRAIGHT_LINE | DECLINING_BALANCE | … | NONE.
+  //                              See enum docs for the math.
+  //   - depreciationStartDate  : the first day of the first period. Usually
+  //                              = purchaseDate, but Finance can defer (e.g.
+  //                              asset was installed Q2). Cron walks from
+  //                              this date forward, idempotent per period.
+  usefulLifeMonths      Int?
+  salvageValue          Decimal?            @db.Decimal(14, 2)
+  depreciationMethod    DepreciationMethod?
+  depreciationStartDate DateTime?
+
+  events              FixedAssetEvent[]
+  approvals           FixedAssetApproval[]         @relation("FixedAssetApprovalTarget")
+  customValues        FixedAssetCustomFieldValue[] @relation("FixedAssetCustomValues")
+  maintenanceLogs     FixedAssetMaintenance[]
+  depreciationEntries DepreciationEntry[]
+
+  // Maintenance tracking. Optional — assets without recurring service can
+  // leave all three null.
+  warrantyExpiresAt       DateTime?
+  nextMaintenanceDueAt    DateTime?
+  maintenanceIntervalDays Int?
+
+  // Per-cycle reminder flags. Cron sets these once each window fires so
+  // the next 4-hourly tick doesn't re-spam. Cleared when the custodian
+  // logs maintenance done (next-due advances → fresh cycle).
+  notifiedMaintenance14DaysBefore Boolean   @default(false)
+  notifiedMaintenance7DaysBefore  Boolean   @default(false)
+  lastMaintenanceDayNotifiedAt    DateTime?
+  // Warranty reminders fire once each — separate flags so the cron's
+  // dedup logic is independent of maintenance.
+  notifiedWarranty30DaysBefore    Boolean   @default(false)
+  notifiedWarranty7DaysBefore     Boolean   @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([category])
+  @@index([condition])
+  @@index([departmentId])
+  @@index([custodianId])
+  @@index([companyId])
+  @@index([assetType])
+  @@index([ownership])
+  @@index([locationId])
+  // Composite for the dept-scoped list sorted by newest (the hot findAll path).
+  // The single [departmentId] index filtered but left createdAt to a separate
+  // sort; this covers filter+sort in one.
+  @@index([departmentId, createdAt])
+  // Disposal register view, and makes the posting job's "exclude disposed"
+  // filter cheap.
+  @@index([disposedAt])
+  @@index([disposedById])
+}
+
+// Immutable audit trail of everything that happens to a fixed asset:
+// creation, edits, custodian transfers, condition changes, photo
+// add/remove. Read into the UI as a chronological timeline so "who
+// had it last?" / "when did it break?" / "who edited X?" become
+// one-click answers.
+//
+// Why a dedicated table instead of leaning on ApprovalHistory: that
+// table is generic + sparsely populated; this one indexes per-asset
+// + timestamp DESC so the per-asset history view is a single
+// index-only scan even at 100k events. Approval-style audit logs
+// scale poorly when queried by entity.
+model FixedAssetEvent {
+  id            String              @id @default(uuid())
+  fixedAssetId  String
+  fixedAsset    FixedAsset          @relation(fields: [fixedAssetId], references: [id], onDelete: Cascade)
+  eventType     FixedAssetEventType
+  performedById String
+  performedBy   User                @relation("FixedAssetEventPerformer", fields: [performedById], references: [id])
+  // before/after snapshot of changed fields. Stored as JSON so the
+  // schema doesn't need to be touched every time we add a new
+  // trackable field.
+  diff          Json?
+  notes         String?
+  createdAt     DateTime            @default(now())
+
+  @@index([fixedAssetId, createdAt(sort: Desc)])
+  @@index([performedById])
+}
+
+enum FixedAssetEventType {
+  CREATED
+  UPDATED
+  CUSTODIAN_TRANSFERRED
+  CONDITION_CHANGED
+  PHOTO_ADDED
+  PHOTO_REMOVED
+  APPROVAL_REQUESTED
+  APPROVED
+  REJECTED
+  MAINTENANCE_LOGGED
+  MAINTENANCE_DUE
+}
+
+// Opt-in proposal queue. Users without direct write rights (or any user
+// who wants a second pair of eyes) can submit a proposal — admins
+// approve/reject with a comment. Approval applies the proposed changes
+// via the existing create/update/transfer service paths, so the audit
+// trail and notifications flow through normally.
+//
+// Why opt-in instead of a global "require approval" feature flag: shipping
+// a hard gate before users are ready to adopt it would block their existing
+// workflow. Existing direct-edit endpoints stay open; the proposal queue
+// is purely additive. Teams can adopt it gradually and disable the direct
+// paths in policy/role config later.
+model FixedAssetApproval {
+  id           String      @id @default(uuid())
+  // Null for CREATE proposals — the asset doesn't exist yet.
+  // SetNull on delete so a deleted asset doesn't cascade-wipe history.
+  fixedAssetId String?
+  fixedAsset   FixedAsset? @relation("FixedAssetApprovalTarget", fields: [fixedAssetId], references: [id], onDelete: SetNull)
+
+  proposalType    FixedAssetProposalType
+  // Free-form JSON payload describing the change. Schema differs by type
+  // (location is carried as locationId (AssetLocation FK) + location name):
+  //   CREATE   → { name, category, departmentId, locationId?, location, custodianId?, condition?, description?, remarks? }
+  //   UPDATE   → { name?, description?, category?, departmentId?, locationId?, location?, custodianId?, condition?, remarks? }
+  //   TRANSFER → { newCustodianId, reason }
+  proposedChanges Json
+  status          FixedAssetApprovalStatus @default(PENDING)
+
+  requestedById String
+  requestedBy   User   @relation("FixedAssetApprovalRequester", fields: [requestedById], references: [id])
+
+  reviewedById    String?
+  reviewedBy      User?     @relation("FixedAssetApprovalReviewer", fields: [reviewedById], references: [id])
+  reviewedAt      DateTime?
+  reviewerComment String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([fixedAssetId])
+  @@index([requestedById])
+  @@index([reviewedById])
+}
+
+enum FixedAssetProposalType {
+  CREATE
+  UPDATE
+  TRANSFER
+}
+
+// Master list of locations an asset can live in. Includes every lab
+// (mirrored 1:1 from Department) plus non-lab places like corridors,
+// reception, storerooms. SUPER_ADMIN + FINANCE manage this list; the
+// asset modal's Location picker reads from it.
+//
+// Why a separate table instead of leaving `FixedAsset.location` as a
+// freetext string: the typo problem ("Lab-1" vs "Lab1" vs "lab 1")
+// makes filtering and reports unreliable. A normalised picker forces
+// consistency, while still letting admins add new entries on the fly.
+model AssetLocation {
+  id                String                    @id @default(uuid())
+  name              String                    @unique
+  // Departments that mainly use this room. Many-to-many: a bay is shared by
+  // compliance and the UI devs, and plenty of rooms (HR, a corridor, an
+  // off-site store) belong to none. Purely a grouping tag — it never limits
+  // who can be placed in the room.
+  departments       AssetLocationDepartment[]
+  // Soft-disable so admins can hide a location from new pickers without
+  // breaking the existing asset rows that reference it by name. Hidden
+  // rows still resolve when reading historical data.
+  isActive          Boolean                   @default(true)
+  // Assets physically located in this lab. onDelete is SetNull (see
+  // FixedAsset.locationRef), but the service blocks deleting a lab with assets.
+  fixedAssets       FixedAsset[]
+  // People who work in this room. SetNull on delete — removing a room
+  // unassigns its occupants rather than deleting anyone.
+  users             User[]
+  // Requests raised from this room (snapshot at creation — see
+  // ComponentRequest.labId). SetNull so deleting a room keeps the history.
+  componentRequests ComponentRequest[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([isActive])
+}
+
+/// Join row tagging a room with a department that mainly uses it. CASCADE on
+/// both sides — the tag is disposable; deleting a room or a department must
+/// never be blocked by it.
+model AssetLocationDepartment {
+  locationId   String
+  location     AssetLocation @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  departmentId String
+  department   Department    @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+
+  @@id([locationId, departmentId])
+  @@index([departmentId])
+}
+
+enum FixedAssetApprovalStatus {
+  // DRAFT — proposer is still filling in the form. Only the proposer
+  // sees these; reviewers' queues filter them out. Drafts can be edited
+  // freely and require full validation only on transition to PENDING.
+  DRAFT
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+// Per-category custom field definition. Lets admins shape what fields show
+// up on the asset form depending on category — e.g. RND_EQUIPMENT shows
+// serialNumber + manufacturer + ratedPower; COMPUTERS_IT shows CPU + RAM +
+// OS. Mirrors the CustomColumn pattern already used for inventory items so
+// the codebase has a single mental model for "configurable extra fields".
+//
+// Why store fieldType as String instead of an enum: keeps the form-renderer
+// future-proof (we can add 'multi-select' or 'file' later without a
+// migration), and the read side validates it against a small switch.
+model FixedAssetCustomField {
+  id        String                       @id @default(uuid())
+  category  AssetCategory
+  name      String
+  fieldType String // 'text' | 'number' | 'date' | 'dropdown' | 'boolean'
+  options   String[] // populated only when fieldType=='dropdown'
+  required  Boolean                      @default(false)
+  order     Int                          @default(0)
+  values    FixedAssetCustomFieldValue[]
+  createdAt DateTime                     @default(now())
+  updatedAt DateTime                     @updatedAt
+
+  @@unique([category, name])
+  @@index([category])
+}
+
+// Per-asset value for a custom field. (fieldId, assetId) is the composite
+// PK so the same field on the same asset has at most one value.
+model FixedAssetCustomFieldValue {
+  fieldId String
+  field   FixedAssetCustomField @relation(fields: [fieldId], references: [id], onDelete: Cascade)
+  assetId String
+  asset   FixedAsset            @relation("FixedAssetCustomValues", fields: [assetId], references: [id], onDelete: Cascade)
+  value   String
+
+  @@id([fieldId, assetId])
+  @@index([assetId])
+}
+
+// Maintenance log entry — one row per actual service done. The
+// `nextMaintenanceDueAt` field on FixedAsset drives the cron reminder; this
+// table is the historical record of WHAT was serviced and by whom. Keeping
+// the two separate (asset-level "what's next" vs log-level "what happened")
+// matches how lab/IT teams already think about this in spreadsheets.
+model FixedAssetMaintenance {
+  id              String     @id @default(uuid())
+  fixedAssetId    String
+  fixedAsset      FixedAsset @relation(fields: [fixedAssetId], references: [id], onDelete: Cascade)
+  performedById   String
+  performedBy     User       @relation("FixedAssetMaintenancePerformer", fields: [performedById], references: [id])
+  performedAt     DateTime   @default(now())
+  notes           String?
+  // Snapshot of what `nextMaintenanceDueAt` was set to after this log.
+  // Optional because not every service log advances the schedule.
+  nextDueSnapshot DateTime?
+
+  @@index([fixedAssetId, performedAt(sort: Desc)])
+  @@index([performedById])
+}
+
+// ============== INVENTORY AUDIT TRAIL =================
+
+model InventoryEvent {
+  id              String        @id @default(uuid())
+  inventoryItemId String
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+
+  eventType      InventoryEventType
+  quantityChange Decimal            @db.Decimal(14, 2) // +N for inflow, -N for outflow
+  stockAfter     Decimal            @db.Decimal(14, 2) // snapshot of stock after this event
+
+  // Optional links to source entities
+  componentRequestId String?
+  componentRequest   ComponentRequest? @relation(fields: [componentRequestId], references: [id])
+  indentId           String?
+  indent             Indent?           @relation(fields: [indentId], references: [id])
+
+  disposition ItemDisposition?
+
+  /// See InventoryEventSource — null wherever provenance is not a question.
+  source InventoryEventSource?
+
+  performedById String
+  performedBy   User   @relation(fields: [performedById], references: [id], onDelete: Restrict)
+
+  notes String?
+
+  createdAt DateTime @default(now())
+
+  @@index([inventoryItemId])
+  @@index([eventType])
+  /// the audit trail's event-type filter, newest first
+  @@index([eventType, createdAt(sort: Desc)])
+  @@index([createdAt])
+  @@index([inventoryItemId, createdAt(sort: Desc)])
+  // The audit trail's new "how did this arrive" filter, and the per-request
+  // drill-down from clicking a REQ number in it.
+  @@index([source])
+  @@index([componentRequestId])
+  /// the receipt trail for one indent
+  @@index([indentId])
+  /// an exposed filter on GET /inventory/events
+  @@index([performedById])
+}
+
+// ============== COMMUNICATION SYSTEM =================
+
+model Conversation {
+  id          String               @id @default(uuid())
+  type        ConversationType
+  name        String? // for groups
+  description String?
+  members     ConversationMember[]
+  messages    Message[]
+  lastMessage String?
+  creatorId   String?
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+  unreadCount Int                  @default(0) // computed natively or kept loosely
+}
+
+model ConversationMember {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role           String       @default("MEMBER") // ADMIN, MEMBER
+  joinedAt       DateTime     @default(now())
+  isPinned       Boolean      @default(false)
+
+  /// When this member last had the conversation open. THE read marker: unread
+  /// count is "messages newer than this, from someone else", and a message is
+  /// READ once every other member's lastReadAt has passed its createdAt.
+  /// Defaults to joinedAt so a new member doesn't inherit the whole backlog as
+  /// unread.
+  lastReadAt DateTime @default(now())
+
+  @@unique([conversationId, userId])
+  /// Drives the per-conversation unread count on every Connect page load.
+  @@index([userId, lastReadAt])
+}
+
+model Message {
+  id             String        @id @default(uuid())
+  conversationId String
+  conversation   Conversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId       String
+  sender         User          @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  text           String?
+  attachments    String[]
+  status         MessageStatus @default(SENT)
+  isSystem       Boolean       @default(false)
+  type           String        @default("text")
+  createdAt      DateTime      @default(now())
+
+  isPinned  Boolean  @default(false)
+  reactions Json?
+  starredBy String[]
+
+  /// The chat read path filters by conversation AND sorts by createdAt desc
+  /// (newest 500, then a `before` cursor to walk back). With only
+  /// [conversationId], Postgres had to read every message in the conversation
+  /// and sort it on each open, so the cost grew forever on a busy thread. The
+  /// unread-count groupBy uses the same two columns. Mirrors the composite
+  /// Notification already had on [userId, isRead, createdAt desc].
+  @@index([conversationId, createdAt(sort: Desc)])
+  @@index([senderId])
+}
+
+// ============== QUOTATION =================
+
+// Procurement's working version of an Indent. The Indent holds the immutable
+// user request; the Quotation holds the editable per-line qty/unitAmount that
+// procurement quotes + the vendor allocations behind them. One Indent can have
+// multiple Quotation versions over time (re-quotes from new vendors, etc).
+//
+// Lifecycle:
+//   DRAFT       — procurement is working on it
+//   SUBMITTED   — pushed for tech/CEO re-approval at firm price
+//   APPROVED    — re-approved; indent moves to AWAITING_PAYMENT
+//   REJECTED    — tech/CEO rejected; procurement may revise + resubmit
+//   SUPERSEDED  — a newer version exists (kept for history)
+enum QuotationStatus {
+  DRAFT
+  SUBMITTED
+  APPROVED
+  REJECTED
+  SUPERSEDED
+}
+
+model Quotation {
+  id         String          @id @default(uuid())
+  indentId   String
+  indent     Indent          @relation(fields: [indentId], references: [id], onDelete: Cascade)
+  version    Int             @default(1)
+  status     QuotationStatus @default(DRAFT)
+  // Sum of all QuotationItem.total. Auto-rolled from items on save.
+  grandTotal Decimal         @default(0) @db.Decimal(14, 2)
+  notes      String?
+
+  submittedById String?
+  submittedBy   User?     @relation("QuotationSubmitter", fields: [submittedById], references: [id], onDelete: Restrict)
+  submittedAt   DateTime?
+
+  items             QuotationItem[]
+  vendorAllocations VendorAllocation[]
+  // Vendor orders finalised from this quotation version (audit trail).
+  vendorOrders      VendorOrder[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([indentId, version])
+  @@index([indentId, status])
+  @@index([submittedById])
+}
+
+// One quotation line per indent item. Holds procurement's edited qty +
+// unitAmount; the linked IndentItem keeps the original request frozen.
+model QuotationItem {
+  id           String     @id @default(uuid())
+  quotationId  String
+  quotation    Quotation  @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  indentItemId String
+  indentItem   IndentItem @relation(fields: [indentItemId], references: [id], onDelete: Cascade)
+  qty          Decimal    @db.Decimal(14, 2)
+  unitAmount   Decimal    @db.Decimal(14, 2)
+  total        Decimal    @db.Decimal(14, 2)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([quotationId, indentItemId])
+  /// quotation lines are fetched per indent item
+  @@index([indentItemId])
+}
+
+// ============== VENDOR ALLOCATION =================
+
+model VendorAllocation {
+  id                      String         @id @default(uuid())
+  // Legacy: allocations were attached directly to indents. Kept (nullable from
+  // here on) so old reads still work during the rollout; new writes target
+  // quotationId only.
+  indentId                String
+  indent                  Indent         @relation(fields: [indentId], references: [id], onDelete: Cascade)
+  // New canonical parent — every allocation belongs to a Quotation version.
+  // Backfill populates this for existing rows; nullable until backfill lands
+  // so the migration is forward-only safe.
+  quotationId             String?
+  quotation               Quotation?     @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  // The per-vendor order this line rolls up into (payment + refund happen here,
+  // not on the indent). Nullable during rollout / for legacy rows; the backfill
+  // groups existing allocations by vendor and stitches this in.
+  vendorOrderId           String?
+  vendorOrder             VendorOrder?   @relation(fields: [vendorOrderId], references: [id], onDelete: SetNull)
+  indentItemId            String
+  indentItem              IndentItem     @relation(fields: [indentItemId], references: [id], onDelete: Cascade)
+  vendorName              String
+  vendorContact           String?
+  // Link to the vendor's product page for THIS allocation. The quote screen has
+  // always offered the field and rendered it as a clickable arrow, but no column
+  // stood behind it — so saving an allocation that carried a URL was rejected by
+  // the global whitelist ("property url should not exist") and the link could
+  // never be kept. Per-allocation, not per-item: two vendors quoting the same
+  // part have two different pages.
+  url                     String?
+  allocatedQty            Decimal        @db.Decimal(14, 2)
+  unitPrice               Decimal?       @db.Decimal(14, 2)
+  total                   Decimal?       @db.Decimal(14, 2)
+  // Per-vendor GST rate (%). GST is charged per vendor invoice, so the rate is a
+  // property of the vendor, not the line — every allocation row for the same
+  // (vendorName, currency) carries the same value (the UI edits it once per
+  // vendor). On finalise the vendor group's rate is applied to its subtotal to
+  // produce VendorOrder.gstAmount, and VendorOrder.amount becomes GST-inclusive.
+  // Nullable/absent → treated as 0% (pre-GST rows read back unchanged).
+  gstPercentage           Decimal?       @db.Decimal(6, 3)
+  // Per-vendor shipping, in the vendor's currency — like the GST rate, the same
+  // value on every row of one (vendorName, currency) group. Typed as the vendor
+  // charges it and added AFTER GST, never taxed (owner, 27 Oct). It counts in
+  // the indent's grand total, so in the CEO-approval check too.
+  shippingCost            Decimal?       @db.Decimal(14, 2)
+  // Per-vendor quote currency. A single item can be sourced from vendors in
+  // different currencies (Amazon India in INR, Alibaba in USD), so currency
+  // lives on the allocation, not the IndentItem. On save the item's firm total
+  // rolls these up: uniform → native sum; mixed → INR. Defaults to INR so all
+  // pre-existing rows read back cleanly.
+  currency                String         @default("INR")
+  // Per-vendor unit of measure. Defaults from the indent item's unit on the
+  // first save, but is editable per vendor row — a vendor may quote in a
+  // different pack size (one quotes NOS, another quotes BOX) for the same item.
+  // Nullable so pre-existing rows read back cleanly (UI falls back to the
+  // indent item's unit when this is null).
+  unit                    String?
+  notes                   String?
+  // --- Vendor OPTION vs committed split -----------------------------------
+  // Procurement may quote more than one vendor per item as ALTERNATIVES for the
+  // admin to choose between. isAlternative=true marks such a row: it carries a
+  // price/ETA/GST for comparison but is EXCLUDED from the Σqty≤line-qty check,
+  // the grand total, the CEO gate, and vendor-order creation. The rows procurement
+  // actually recommends (the suggested split) stay isAlternative=false and drive
+  // all totals exactly as before. At admin approval, select-vendors sets the
+  // final split across an item's options, flips the chosen rows to committed,
+  // and marks the rest DISCARDED (isDiscarded=true, kept as isAlternative=true so
+  // every existing committed-only filter still excludes them). Discarded rows are
+  // RETAINED — not deleted — until the indent is actually APPROVED, so an admin
+  // can undo an accidental Save and bring options back right up to sign-off.
+  isAlternative           Boolean        @default(false)
+  // Marks an alternative the admin has explicitly discarded during selection.
+  // Excluded from every count/total (already true via isAlternative=true), does
+  // NOT block approval (unlike an undecided option), and is hard-deleted only
+  // when tech approval is granted. Lets "Save changes" be non-destructive.
+  isDiscarded             Boolean        @default(false)
+  // Procurement's ETA estimate captured DURING quoting, per vendor option — a
+  // decision factor the admin weighs when picking a vendor. Kept separate from
+  // expectedDeliveryDate below (which is the firm post-order delivery date) so
+  // setting a quote-time estimate never looks like the order was placed.
+  quotedEtaDate           DateTime?
+  quotedEtaHasTime        Boolean        @default(false)
+  // --- Per-vendor delivery tracking ---------------------------------------
+  // These are set AFTER the indent leaves procurement's editing window
+  // (post-ORDERED). saveAllocations() delete-recreates allocation rows, but
+  // ONLY while the indent is APPROVED / QUOTATION_IN_PROGRESS — so these
+  // post-ORDERED fields can never be clobbered by a re-save.
+  shipmentStage           ShipmentStage? // this line's physical stage: IN_TRANSIT / CUSTOMS / REACHED (null until shipped). Drives VendorOrder.status + indent rollup.
+  expectedDeliveryDate    DateTime? // per-vendor ETA (the per-indent ETA is the earliest of these in practice)
+  expectedDeliveryHasTime Boolean        @default(false)
+  actualDeliveryDate      DateTime? // set when this vendor's shipment is shelved — marks the allocation "received"
+  receivedQty             Decimal?       @db.Decimal(14, 2) // qty actually shelved for this allocation
+  createdAt               DateTime       @default(now())
+
+  @@index([indentId])
+  @@index([quotationId])
+  @@index([vendorOrderId])
+  /// allocations are grouped per indent item
+  @@index([indentItemId])
+}
+
+// ============== VENDOR ORDER =================
+// One purchase from one vendor within an indent — the real unit of payment,
+// tracking, and refund. The indent/BOM is just the list that groups these;
+// each VendorOrder is a separate "website checkout" that Finance pays
+// independently, on its own day, with its own method and txn. Receiving stays
+// per-allocation (an order can arrive in parts). Each row carries its own
+// lifecycle `status` (the column the BOM table shows + updates per row);
+// the indent's rolled-up status is derived from these.
+model VendorOrder {
+  id             String     @id @default(uuid())
+  indentId       String
+  indent         Indent     @relation(fields: [indentId], references: [id], onDelete: Cascade)
+  // Quotation version this order was finalised from (audit). Nullable for
+  // backfilled rows where we can't always resolve the active quotation.
+  quotationId    String?
+  quotation      Quotation? @relation(fields: [quotationId], references: [id], onDelete: SetNull)
+  vendorName     String
+  vendorContact  String?
+  // Order total in the vendor's own currency, GST- and shipping-INCLUSIVE: the
+  // vendor subtotal (sum of its allocations' line totals) PLUS gstAmount PLUS
+  // shippingAmount below. This is the figure Finance actually pays and the
+  // refund is measured against. The subtotal is (amount - gstAmount - shippingAmount).
+  amount         Decimal    @db.Decimal(14, 2)
+  // Per-vendor GST applied to this order's subtotal. gstPercentage is the rate;
+  // gstAmount is the money (= round(subtotal * rate / 100, 2)). Both default to
+  // 0/null so existing orders read back with amount == subtotal (unchanged).
+  gstPercentage  Decimal?   @db.Decimal(6, 3)
+  gstAmount      Decimal    @default(0) @db.Decimal(14, 2)
+  // The vendor's shipping, charged once per vendor and added after GST, so
+  // amount = subtotal + gstAmount + shippingAmount. 0 on orders from before it.
+  shippingAmount Decimal    @default(0) @db.Decimal(14, 2)
+  currency       String     @default("INR")
+
+  // Master lifecycle status for THIS vendor order — the per-row "Status" column
+  // the BOM table shows and updates independently of every other row.
+  status VendorOrderStatus @default(AWAITING_PAYMENT)
+
+  // --- Procurement → Finance handoff (per vendor) ---
+  paymentMethod      String? // 'ONLINE' | 'WIRE_TRANSFER' | 'CHEQUE' | 'CASH' | 'OTHER'
+  paymentMethodNotes String?
+  paymentHandoffById String?
+  paymentHandoffBy   User?     @relation("VendorOrderHandoff", fields: [paymentHandoffById], references: [id], onDelete: Restrict)
+  paymentHandoffAt   DateTime?
+
+  // --- Finance "Mark as Paid" (per vendor) ---
+  paymentTransactionId String?
+  paymentReceiptPath   String? // relative path under /uploads/payment-receipts/...
+  paidAt               DateTime?
+  paidById             String?
+  paidBy               User?     @relation("VendorOrderPayer", fields: [paidById], references: [id], onDelete: Restrict)
+
+  // --- Order placed with vendor (per vendor) — each checkout is ordered on its
+  // own clock, with its own ETA + carrier/tracking notes. PAID → ORDERED. The
+  // indent-level expectedDeliveryDate is the rolled-up MAX of these (the
+  // requester's stuff is complete only when the last vendor delivers). ---
+  orderedAt               DateTime?
+  orderedById             String?
+  orderedBy               User?     @relation("VendorOrderOrderer", fields: [orderedById], references: [id], onDelete: Restrict)
+  expectedDeliveryDate    DateTime?
+  expectedDeliveryHasTime Boolean   @default(false)
+  trackingNotes           String? // carrier name, AWB / tracking ref, vendor's note
+  actualDeliveryDate      DateTime? // stamped when this vendor order hits RECEIVED
+
+  // --- Refund (per vendor) — same block as the legacy indent refund fields ---
+  refundStatus         RefundStatus @default(NONE)
+  refundExpectedDate   DateTime?
+  refundExpectedAmount Decimal?     @db.Decimal(14, 2)
+  refundReceivedDate   DateTime?
+  refundReceivedAmount Decimal?     @db.Decimal(14, 2)
+  refundTransactionId  String?
+  refundReceiptPath    String? // relative path under /uploads/refund-receipts/...
+  refundNotes          String?
+  refundUpdatedById    String?
+  refundUpdatedBy      User?        @relation("VendorOrderRefundUpdater", fields: [refundUpdatedById], references: [id], onDelete: Restrict)
+  refundUpdatedAt      DateTime?
+
+  allocations VendorAllocation[]
+
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  /// Proofs of payment for this vendor order.
+  paymentReceipts PaymentReceipt[] @relation("VendorOrderPaymentReceipts")
+
+  @@index([indentId])
+  @@index([status])
+  @@index([refundStatus])
+  /// orders are fetched per quotation
+  @@index([quotationId])
+  @@index([orderedById])
+  @@index([paidById])
+  @@index([paymentHandoffById])
+  @@index([refundUpdatedById])
+}
+
+// ============== VENDOR CODE LIST =================
+
+model VendorCode {
+  id            String   @id @default(uuid())
+  vendorCode    String
+  vendorName    String
+  productDealt  String?
+  vendorType    String?
+  location      String?
+  email         String?
+  contactNo     String?
+  contactPerson String?
+  category      String   @default("DOMESTIC") // DOMESTIC or INTERNATIONAL
+  section       String? // "product" or "service"
+  responsive    Boolean  @default(true) // true = responds, false = unresponsive/bot
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  /// Contracts, GST certificates, price lists — uploaded against the vendor
+  /// row itself. Cascades: deleting the vendor deletes its paperwork, which is
+  /// what "remove this vendor" means to the person clicking it.
+  forms VendorForm[]
+
+  @@index([category])
+  @@index([vendorCode])
+}
+
+model VendorEditHistory {
+  id           String   @id @default(uuid())
+  vendorCodeId String
+  field        String
+  oldValue     String?
+  newValue     String?
+  editedById   String
+  editedBy     User     @relation("VendorEdits", fields: [editedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@index([vendorCodeId])
+  @@index([createdAt])
+  @@index([editedById])
+}
+
+// ============== VENDOR FORMS =================
+
+model VendorForm {
+  id           String   @id @default(uuid())
+  fileName     String
+  filePath     String
+  fileSize     Int
+  uploadedById String
+  uploadedBy   User     @relation("VendorForms", fields: [uploadedById], references: [id])
+  /// The optional label the uploader gives a document ("MSA 2026", "GST cert").
+  /// Reuses the column the standalone forms page called "notes" so nothing
+  /// already typed there is lost — it was always a human label for the file.
+  notes        String?
+  createdAt    DateTime @default(now())
+
+  /// Which vendor this document belongs to. Nullable because documents
+  /// predating the per-vendor move have no vendor to point at: they were
+  /// uploaded to a flat list that had no such column. Deleting them to make
+  /// the FK required would destroy paperwork nobody asked us to destroy, so
+  /// they stay and the Vendor Code List offers to file them.
+  vendorCodeId String?
+  vendorCode   VendorCode? @relation(fields: [vendorCodeId], references: [id], onDelete: Cascade)
+
+  @@index([uploadedById])
+  @@index([createdAt])
+  /// Every read on the new page is "documents for this one vendor".
+  @@index([vendorCodeId])
+}
+
+// ============== UPLOAD HISTORY =================
+
+model UploadBatch {
+  id           String   @id @default(uuid())
+  uploadedById String
+  uploadedBy   User     @relation("UploadBatches", fields: [uploadedById], references: [id])
+  itemCount    Int
+  itemIds      String[]
+  fileName     String?
+  createdAt    DateTime @default(now())
+
+  @@index([uploadedById])
+  @@index([createdAt])
+}
+
+// ============== CUSTOM COLUMNS =================
+
+model CustomColumn {
+  id             String              @id @default(uuid())
+  name           String
+  fieldType      String              @default("text")
+  createdById    String
+  createdBy      User                @relation("CustomColumns", fields: [createdById], references: [id])
+  visibility     String              @default("private")
+  visibleToRoles String[]
+  visibleToDepts String[]
+  filterOptions  String[]
+  values         CustomColumnValue[]
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  @@index([createdById])
+}
+
+model CustomColumnValue {
+  id              String        @id @default(uuid())
+  customColumnId  String
+  customColumn    CustomColumn  @relation(fields: [customColumnId], references: [id], onDelete: Cascade)
+  inventoryItemId String
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  value           String
+
+  @@unique([customColumnId, inventoryItemId])
+  @@index([inventoryItemId])
+}
+
+// ============== PLATFORM CREDENTIALS VAULT =================
+
+model PlatformCredential {
+  id                String  @id @default(uuid())
+  platform          String
+  loginId           String
+  encryptedPassword String
+  iv                String // AES initialization vector
+  authTag           String // GCM auth tag
+  notes             String?
+  createdById       String
+  createdBy         User    @relation("PlatformCredentialCreator", fields: [createdById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([createdById])
+}
+
+model VaultConfig {
+  id            String   @id @default(uuid())
+  masterKeyHash String // bcrypt hash of master password for verification
+  resetEmail    String? // Email authorized to receive OTP for vault reset
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+// Off-site backup config — singleton row (only ever 0 or 1 exists).
+// Holds the encrypted credentials for ONE of two destinations (GitHub
+// Contents API OR S3-compatible object storage), the active destination
+// pointer, the schedule toggle, and the result of the last attempt.
+//
+// All credentials are encrypted at rest with the existing
+// VaultCryptoService (AES-256-GCM, VAULT_SECRET_KEY-derived) so a DB
+// dump alone can't read them. Each backup blob is ALSO encrypted with
+// the same key before upload, so a leaked PAT + repo or leaked S3
+// access key + bucket still doesn't reveal data.
+//
+// Lifecycle:
+//   - Super-admin sets credentials via the Database Manager page (paste
+//     PAT/access keys + destination metadata + enable toggle).
+//   - The hourly cron checks `enabled` + `destination`, decrypts the
+//     blob for that destination, runs the existing JSON+uploads
+//     archive, encrypts + uploads, stamps `lastBackupAt` /
+//     `lastBackupResult`.
+//   - Toggle `enabled` off to pause without losing the credential.
+model BackupConfig {
+  id String @id @default(uuid())
+
+  // ---- GitHub backup destination ----
+  // Each backup is AES-256-GCM encrypted with VAULT_SECRET_KEY locally,
+  // then PUT to the configured GitHub repo via the Contents API. Free
+  // option that works on personal accounts.
+  //
+  // The PAT is encrypted at rest with the same crypto pattern. Without
+  // VAULT_SECRET_KEY, the token can't be decrypted, so a stolen DB
+  // doesn't expose the GitHub repo.
+  githubEncryptedToken String?
+  githubTokenIv        String?
+  githubTokenAuthTag   String?
+  githubRepo           String? // "owner/repo" form, e.g. "vaibhavadarani-art/lab-management-data-backups"
+  githubBranch         String? // optional; defaults to "main" in the service
+
+  // ---- S3 backup destination ----
+  // Standard option for production. Works with AWS S3, Cloudflare R2,
+  // Backblaze B2, DigitalOcean Spaces, MinIO — anything S3-compatible.
+  // Each backup is AES-256-GCM encrypted with VAULT_SECRET_KEY locally,
+  // then PutObject'd to `<prefix>/YYYY-MM/<filename>.enc`. Both the
+  // access key ID and secret access key are encrypted at rest with the
+  // same crypto pattern.
+  //
+  // `s3Endpoint` is optional — set it for R2/B2/Spaces/MinIO. Leave
+  // empty for AWS (the SDK derives the endpoint from `s3Region`).
+  s3EncryptedAccessKeyId String?
+  s3AccessKeyIdIv        String?
+  s3AccessKeyIdAuthTag   String?
+  s3EncryptedSecretKey   String?
+  s3SecretKeyIv          String?
+  s3SecretKeyAuthTag     String?
+  s3Bucket               String?
+  s3Region               String?
+  s3Prefix               String? // optional folder prefix inside the bucket, e.g. "lab-prod"
+  s3Endpoint             String? // optional non-AWS endpoint URL (R2/B2/Spaces/MinIO)
+
+  // Which destination is active: NONE / GITHUB / S3. The cron reads this
+  // to decide where to push. Storing the destination separately (vs
+  // inferring from which credentials are filled) avoids ambiguity when
+  // both are configured but only one is meant to be used.
+  destination BackupDestination @default(NONE)
+
+  // Master switch. Off by default — backups don't fire until super-admin
+  // pastes creds + flips this on. Lets us ship the feature without
+  // accidentally trying to upload to a half-configured destination.
+  enabled               Boolean   @default(false)
+  // Last-run telemetry — surfaced on the Database Manager page so the
+  // super-admin sees at a glance whether the schedule is healthy.
+  lastBackupAt          DateTime?
+  lastBackupFilename    String?
+  lastBackupSizeBytes   Int?
+  lastBackupResult      String? // 'OK' or short error message
+  // Last time an upload actually SUCCEEDED. lastBackupAt is the last ATTEMPT,
+  // written on failure too, so it cannot answer "how old is the newest copy".
+  lastBackupSucceededAt DateTime?
+  // Last failure/staleness alert sent, so a long outage alerts once and then
+  // reminds daily instead of every hour.
+  lastAlertAt           DateTime?
+
+  // Per destination. S3 and GitHub run side by side, each on its own schedule
+  // (S3 hourly, GitHub daily — fixed in code), so each needs its own switch,
+  // status and alert throttle. The single-destination columns above are kept
+  // as a summary across both: last attempt, last success, overall result.
+  s3Enabled             Boolean   @default(false)
+  s3LastAttemptAt       DateTime?
+  s3LastSucceededAt     DateTime?
+  s3LastResult          String?
+  s3LastAlertAt         DateTime?
+  githubEnabled         Boolean   @default(false)
+  githubLastAttemptAt   DateTime?
+  githubLastSucceededAt DateTime?
+  githubLastResult      String?
+  githubLastAlertAt     DateTime?
+  // Destination-specific reference to the last uploaded blob — GitHub
+  // blob SHA or S3 object key. Renders the "Open last in <dest>" link
+  // in the UI without a list-roundtrip.
+  lastBackupRef         String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+// Which off-site destination the hourly backup cron pushes to.
+// NONE = local-only (the on-disk archive still happens; just no off-site).
+enum BackupDestination {
+  NONE
+  GITHUB
+  S3
+}
+
+// ---------------------------------------------------------------------------
+// BOM Lists — Bill-of-Materials batch component requests
+// ---------------------------------------------------------------------------
+// A requester building a new project/device often needs many components at
+// once. Instead of clicking "Request Component" once per item, they build a
+// named, persistent list (a BOM) and submit it in one click. On submit the
+// system fans out into N ComponentRequests, each of which follows the
+// existing approval/issue pipeline unchanged. The bomListId back-ref on
+// ComponentRequest preserves the grouping so we can render "from BOM-005"
+// chips and group rows on the inventory-clerk queue.
+
+// BOM lifecycle states. The BOM stays a single unit through approval;
+// it only "splits" into ComponentRequests + Indent at the ROUTED step
+// (after the single approval clears). This keeps the approval queue
+// human-scale (300-item BOM = 1 row in the approver's queue, not 300).
+//
+// State machine (single-stage approval):
+//   DRAFT
+//     ↓ user clicks Submit
+//   SUBMITTED → one approval queue (a manager OR admin signs off)
+//     • a manager/admin raising their OWN BOM self-approves at submit
+//     ↓ approver approves
+//   MANAGER_APPROVED → transient: the same transaction immediately routes.
+//     The status value is kept only to carry the approver stamp + the
+//     proven updateMany race-guard; a BOM is never observed resting here.
+//     ↓ system spawns ComponentRequests + Indent
+//   ROUTED → inventory + procurement see their lanes. Any spawned indent
+//            then runs its OWN procurement cycle (tech/CEO/finance); the
+//            BOM itself does no further approval. receivedAt stamps when
+//            both lanes close out.
+//
+// Side branches:
+//   SUBMITTED → REJECTED (reason required)
+//   SUBMITTED → DRAFT via recall (only while no approver has acted)
+enum BomListStatus {
+  DRAFT
+  SUBMITTED
+  MANAGER_APPROVED
+  ROUTED
+  // Terminal "BOM cycle done" state. A ROUTED BOM completes the instant
+  // EVERY spawned artefact is closed out: no spawned ComponentRequest left
+  // in {PENDING, APPROVED, YET_TO_ISSUE} (all physically issued to the
+  // requester) AND every spawned Indent terminal (RECEIVED/CANCELLED/
+  // REJECTED). Written by BomFulfillmentService.maybeCompleteBom at the
+  // issue / back-order-claim / indent-terminal trigger points; stamps
+  // `receivedAt`. COMPLETED + REJECTED + prior versions = the BOM history.
+  COMPLETED
+  REJECTED
+}
+
+// Per-line review verdict an approver records on individual BOM rows.
+// The reviewer can tick a subset of lines and Approve / Reject just those
+// (reason required on reject) instead of the all-or-nothing whole-BOM
+// approve. Lines default to PENDING; the final "Approve BOM" routes every
+// non-REJECTED line (PENDING + APPROVED), while REJECTED lines are skipped
+// at routing and surfaced back to the creator with the reason.
+enum BomLineReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model BomList {
+  id       String        @id @default(uuid())
+  // Auto-generated BOM-001, BOM-002 — uses the existing generateSerial pattern.
+  // Uniqueness is enforced by a partial index on live (deletedAt IS NULL) rows
+  // to match the policy used on User.email / Indent.serialNo / etc.
+  // `BomList_serialNo_live_key`. This one was described here from the day the
+  // model landed and created for the first time in
+  // `20261016120000_restore_dropped_unique_indexes`.
+  serialNo String
+  name     String
+  status   BomListStatus @default(DRAFT)
+
+  // Revision counter. Starts at 1. A creator "revise" on a ROUTED BOM
+  // (edit-after-route, allowed until procurement's quote is approved)
+  // cancels the downstream indent + un-issued requests, pulls the BOM
+  // back to DRAFT, and bumps this to N+1. Surfaces as a "vN" badge.
+  version Int @default(1)
+
+  // List-level defaults — every spawned ComponentRequest inherits these at submit.
+  // Captured at create-time + editable while DRAFT.
+  projectId     String?
+  project       Project?     @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  departmentId  String
+  department    Department   @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  nature        Nature       @default(TEMPORARY)
+  durationValue Int          @default(1)
+  durationUnit  DurationUnit @default(DAYS)
+  // Shared procurement purpose for the whole BOM — captured once on the
+  // editor and inherited by every spawned IndentItem whose own line-level
+  // purpose is blank. Per-line purpose (BomListItem / BomListCustomItem)
+  // overrides this when set. Optional; routeBom still falls back to a
+  // generated default if both are empty.
+  purpose       String?
+
+  createdById        String
+  createdBy          User                       @relation("BomListOwner", fields: [createdById], references: [id], onDelete: Restrict)
+  responsiblePersons BomListResponsiblePerson[]
+
+  submittedAt DateTime?
+
+  // Single approval stamp — set once when the manager/admin sign-off
+  // clears. Surfaces on the timeline as "who approved when". (The BOM
+  // has no tech/CEO stage of its own; any spawned indent carries its
+  // own tech/CEO approvals downstream.)
+  managerApprovedById String?
+  managerApprovedBy   User?     @relation("BomListManagerApprover", fields: [managerApprovedById], references: [id], onDelete: SetNull)
+  managerApprovedAt   DateTime?
+
+  // Set true when revise() pulls a ROUTED BOM back to DRAFT. The prior
+  // manager sign-off is preserved (managerApprovedBy stays stamped), so the
+  // next submit() auto-routes immediately instead of re-entering the
+  // approval queue — the edited version inherits the original approval.
+  // Cleared back to false once that auto-route fires.
+  approvalInherited Boolean @default(false)
+
+  // When the system actually spawned the ComponentRequests + Indent and
+  // they appeared in inventory + procurement queues. Set automatically
+  // after the final approval clears.
+  routedAt DateTime?
+
+  // When both lanes (in-stock issued by inventory + procurement-bound
+  // indent received) closed out. Drives the "fully fulfilled" state +
+  // creator notification.
+  receivedAt DateTime?
+
+  // Snapshot totals computed at submit time so the CEO-threshold gate
+  // is a fast lookup (no need to re-sum line items every request).
+  //   estimatedGrandTotal: sum of every line's (qty × estimatedUnitAmount)
+  //   procurementSubtotal: sum of ONLY the lines going to procurement
+  //                        (out-of-stock inventory items + all custom items)
+  // The threshold uses procurementSubtotal, not estimatedGrandTotal — in-
+  // stock pulls don't need CEO sign-off no matter how big.
+  estimatedGrandTotal Decimal? @db.Decimal(14, 2)
+  procurementSubtotal Decimal? @db.Decimal(14, 2)
+
+  // Rejection metadata. Set when an approver clicks Reject. The BOM
+  // moves to REJECTED status; the creator can edit + resubmit as a
+  // new version (tracked via the audit log).
+  rejectedById    String?
+  rejectedBy      User?     @relation("BomListRejecter", fields: [rejectedById], references: [id], onDelete: SetNull)
+  rejectedAt      DateTime?
+  rejectionReason String?
+  rejectionStage  String? // always 'MANAGER' (single approval stage)
+
+  items           BomListItem[]
+  // User-typed lines that aren't in the inventory catalog. After the
+  // approval clears (→ ROUTED), these (plus any out-of-stock `items`)
+  // get bundled into ONE Indent and sent to procurement.
+  customItems     BomListCustomItem[]
+  // Set at ROUTED — each spawned request points back here via ComponentRequest.bomListId.
+  spawnedRequests ComponentRequest[]
+  // Set at ROUTED — the indent that procurement received for the
+  // out-of-stock + custom lines (at most one per BOM).
+  spawnedIndents  Indent[]
+
+  // Per-BOM timeline. Every state transition + items-edit writes one row.
+  // Auditor opens BOM-005 → sees the full lifecycle in this table, NOT
+  // 300 ComponentRequest entries scattered across the requests audit
+  // trail. That's the whole point of Option B's deferred-split design.
+  auditEntries BomListAuditEntry[]
+
+  // Frozen full-line snapshots, one per CLOSED version. A version is sealed
+  // (its complete 200–500 line set copied into `rows` JSON) at the moment it
+  // is left behind — i.e. when a bounce/revise bumps `version`. The CURRENT
+  // (live) version is never snapshotted; it's read straight off items/
+  // customItems. So a BOM at v3 carries snapshots for v1 + v2; the version
+  // dropdown renders v3 live and v1/v2 from here. Append-only; never mutated.
+  versionSnapshots BomListVersionSnapshot[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([createdById, status, createdAt(sort: Desc)])
+  @@index([departmentId])
+  @@index([deletedAt])
+  // Approval queue queries hit one of these stages constantly. Indexing
+  // the status column directly so `WHERE status = 'SUBMITTED'` (manager
+  // queue) stays sub-millisecond at scale.
+  @@index([status, createdAt(sort: Desc)])
+  /// the project filter on BOM lists
+  @@index([projectId])
+  @@index([managerApprovedById])
+  @@index([rejectedById])
+}
+
+// Per-BOM audit timeline. Append-only event log; one row per state
+// transition or items edit. Drives the Timeline drawer on the BOM
+// editor + the auditor's "show me what happened to BOM-005" query.
+//
+// Why a dedicated table vs reusing the generic ApprovalHistory model:
+//   - ApprovalHistory is keyed by (entityType, entityId) strings — fine
+//     for cross-entity queries but lossy for typed reads. BOM is now the
+//     primary unit; having a direct FK keeps queries fast + cascade-safe.
+//   - The `diff` payload shape is BOM-specific (added items, removed
+//     items, qty changes). Generic ApprovalHistory.diff would force
+//     callers to do shape gymnastics.
+/// Who removed a server snapshot, and when.
+///
+/// Snapshots are the only copy of the database outside the database. Deleting
+/// one is a quiet, irreversible act performed from a page whose whole purpose
+/// is destructive operations, and until now it left no trace: a snapshot that
+/// should have been there was simply absent, with no way to tell whether it
+/// was deleted on purpose, deleted by mistake, or never taken.
+///
+/// Rows are deliberately NOT deleted with the file — the record outlives the
+/// thing it describes, which is the entire point.
+/// Something broke and nobody was told.
+///
+/// Until this existed, a failure in production reached exactly one place: the
+/// container's stdout, which nobody reads. `logError` on the frontend wrote to
+/// the browser console — i.e. to the user's own machine, where it helps
+/// nobody. So the only way anyone learned the app was broken was somebody
+/// complaining, and the quiet failures (a background refresh, a stat tile that
+/// silently stopped loading) were never reported at all.
+///
+/// Deliberately a table rather than a third-party service: Sentry needs an
+/// account and a key this codebase does not have, and "we will wire it up
+/// later" is how it stayed unwired. The shape here is close enough to what a
+/// forwarder would send that pointing it at Sentry later is a small change.
+model ErrorLog {
+  id String @id @default(uuid())
+
+  /// Groups repeats. One row per distinct problem, with a count — otherwise a
+  /// single broken page in a loop buries everything else within minutes.
+  fingerprint String
+
+  /// 'server' or 'client'.
+  source  String
+  message String
+  /// Stack where there is one. Capped at write time.
+  detail  String?
+  /// Request path, or the page the browser was on.
+  path    String?
+  /// HTTP status, for server-side failures.
+  status  Int?
+
+  /// Who hit it, when they were signed in. Null for anonymous or background.
+  userId String?
+  user   User?   @relation("ErrorLogUser", fields: [userId], references: [id], onDelete: SetNull)
+
+  userAgent String?
+
+  count     Int      @default(1)
+  firstSeen DateTime @default(now())
+  lastSeen  DateTime @default(now())
+
+  /// Set when somebody has looked at it, so the list can show what is new.
+  resolvedAt DateTime?
+
+  @@unique([fingerprint])
+  @@index([lastSeen(sort: Desc)])
+  @@index([resolvedAt])
+  @@index([userId])
+}
+
+model DatabaseSnapshotAudit {
+  id       String @id @default(uuid())
+  /// The snapshot's filename as the operator saw it on the page.
+  filename String
+  /// DELETED today. A field rather than a boolean so restores or exports can
+  /// be recorded later without a migration.
+  action   String
+
+  /// Size at the moment it was removed, so the history can say what was lost.
+  /// Null when the file was already gone.
+  sizeBytes Int?
+
+  /// Nullable like ApprovalHistory's: a retention sweep has no human behind
+  /// it. Every operator-driven delete passes a real id.
+  performedById   String?
+  performedBy     User?   @relation("UserSnapshotAudits", fields: [performedById], references: [id], onDelete: SetNull)
+  /// Denormalised so the history still names someone after the account is
+  /// deleted — an audit trail that forgets who did it is not one.
+  performedByName String?
+
+  createdAt DateTime @default(now())
+
+  @@index([createdAt(sort: Desc)])
+  @@index([performedById])
+}
+
+model BomListAuditEntry {
+  id        String  @id @default(uuid())
+  bomListId String
+  bomList   BomList @relation(fields: [bomListId], references: [id], onDelete: Cascade)
+
+  // What happened. Documented enum-style for typed reads on the
+  // frontend timeline (icon + label per action).
+  //   CREATED | ITEMS_EDITED | SUBMITTED | RECALLED |
+  //   MANAGER_APPROVED | REJECTED | ROUTED
+  action String
+
+  // Who did it. SetNull on user delete so audit history survives
+  // staff turnover (the name on the timeline becomes "Deleted user").
+  performedById String?
+  performedBy   User?   @relation("BomListAuditPerformer", fields: [performedById], references: [id], onDelete: SetNull)
+
+  // Free-form note shown inline on the timeline. For REJECTED:
+  // captures the rejection reason. For ITEMS_EDITED: a short summary
+  // ("Added 2 items, removed 1"). For approvals: optional remark.
+  notes String?
+
+  // Structured diff payload. Shape depends on action:
+  //   ITEMS_EDITED: { added: [...], removed: [...], qtyChanges: [...] }
+  //   REJECTED:     { stage: 'MANAGER'|'TECH'|'CEO', reason: string }
+  //   SUBMITTED:    { estimatedGrandTotal, procurementSubtotal, itemCount }
+  //   ROUTED:       { spawnedRequestIds: [...], spawnedIndentId }
+  diff Json?
+
+  createdAt DateTime @default(now())
+
+  @@index([bomListId, createdAt(sort: Desc)])
+  @@index([performedById])
+}
+
+// Frozen, full-line snapshot of ONE closed BOM version. Unlike the audit
+// log (which records lossy *changes* — "2 items added" without quantities),
+// this stores the COMPLETE line set as it stood when the version was sealed,
+// so the version dropdown can render an exact read-only "this is what v1 was"
+// view. Sealed at the version boundary (bounce / revise) for the version
+// being left behind; the live version is read straight off BomList.items.
+//
+// `rows` is a pre-projected JSON array — one object per line, already shaped
+// the way the slip table renders it (name, meta, qty, unit, amount, currency,
+// purpose, url, dest, review verdict, custom flag). Pre-projecting means the
+// read-only viewer needs no live re-derivation (stock/FX/etc. are frozen as
+// they were), and a 500-line version is one row here, not 500.
+model BomListVersionSnapshot {
+  id        String  @id @default(uuid())
+  bomListId String
+  bomList   BomList @relation(fields: [bomListId], references: [id], onDelete: Cascade)
+
+  // The version this snapshot froze (the value of BomList.version at the
+  // instant it was sealed, BEFORE the boundary bumped it). Unique per BOM.
+  version Int
+
+  // Why the version closed — mirrors the audit action that bumped it:
+  // 'RETURNED_FOR_REVISION' (approver bounce) | 'REVISED' (creator edit-after-route).
+  reason String
+
+  // Who triggered the boundary (approver / reviser). SetNull on delete so the
+  // snapshot survives staff turnover.
+  capturedById String?
+  capturedBy   User?   @relation("BomListSnapshotCapturer", fields: [capturedById], references: [id], onDelete: SetNull)
+
+  // Pre-projected line rows (see model doc). Array of slip-row-shaped objects.
+  rows Json
+
+  // Denormalised so the dropdown's metadata list ("v1 · 212 lines · ₹1.2L")
+  // renders without parsing the full rows blob.
+  itemCount           Int      @default(0)
+  procurementSubtotal Decimal? @db.Decimal(14, 2)
+  estimatedGrandTotal Decimal? @db.Decimal(14, 2)
+
+  createdAt DateTime @default(now())
+
+  @@unique([bomListId, version])
+  @@index([bomListId])
+  @@index([capturedById])
+}
+
+model BomListItem {
+  id                  String        @id @default(uuid())
+  bomListId           String
+  bomList             BomList       @relation(fields: [bomListId], references: [id], onDelete: Cascade)
+  inventoryItemId     String
+  inventoryItem       InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Restrict)
+  qty                 Decimal       @db.Decimal(14, 2)
+  // Per-line nature override. Default PERMANENT — most BOM lines are
+  // consumed/embedded in a build, so "permanent" is the common case (and
+  // saves the requester from toggling every row). Temporary lines borrow
+  // for the per-line duration below (falling back to the parent list's
+  // duration if not explicitly set on the line).
+  nature              Nature        @default(PERMANENT)
+  // Per-line loan window for Temporary items. Different items often have
+  // genuinely different loan needs (solder station for 5 days vs. test
+  // jig for 3 weeks), so this is per-row rather than list-level. NULL =
+  // inherit BomList.durationValue/durationUnit (still useful as a
+  // bulk-default for lists where every Temporary item really does share
+  // the same loan window). Ignored entirely for PERMANENT lines.
+  durationValue       Int?
+  durationUnit        DurationUnit?
+  // Used when the line ends up routing to procurement (qty > stock at
+  // submit time). Becomes the IndentItem.purpose on the spawned indent.
+  // For lines that go to inventory (qty ≤ stock) this field is ignored.
+  // Optional in the schema; submit() falls back to a sensible default if
+  // empty so users aren't forced to fill purpose on every line.
+  purpose             String?
+  // Estimated unit price the requester suggests for procurement. Drives
+  // the indent grandTotal — procurement may override during quoting.
+  estimatedUnitAmount Decimal?      @db.Decimal(14, 2)
+  // Currency the estimated unit price is quoted in. Defaults to INR; a non-INR
+  // out-of-stock line carries its currency onto the spawned IndentItem, and
+  // BOM-level totals convert it to INR via the FX table so the rollup stays
+  // comparable. Ignored for lines that stay in inventory (qty ≤ stock).
+  currency            String        @default("INR")
+  // Optional vendor link the requester pastes (Amazon / Mouser / etc.).
+  // When the line ends up routing to procurement (qty > stock at submit),
+  // this carries onto the IndentItem.url so the buyer can click straight
+  // through to the product page. Ignored for lines that stay in inventory.
+  url                 String?
+  notes               String?
+
+  // Per-line approval verdict. An approver can tick this row and approve /
+  // reject it on its own; routeBom skips REJECTED rows. reviewNote carries
+  // the rejection reason back to the creator (null while PENDING/APPROVED).
+  reviewStatus BomLineReviewStatus @default(PENDING)
+  reviewNote   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Adding the same item to a list twice should bump qty in place, not create
+  // a duplicate row. Backend's add-items endpoint uses this for upsert semantics.
+  @@unique([bomListId, inventoryItemId])
+  @@index([inventoryItemId])
+}
+
+model BomListResponsiblePerson {
+  bomListId String
+  bomList   BomList @relation(fields: [bomListId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([bomListId, userId])
+  /// See RequestResponsiblePerson — same reason, same query shape.
+  @@index([userId])
+}
+
+// Custom items on a BOM — components the requester needs but that aren't
+// in our inventory catalog (e.g. a new chip from a new vendor). At submit
+// time these (plus any out-of-stock BomListItems) get bundled into ONE
+// Indent that goes straight to procurement. The shape mirrors IndentItem
+// fields one-to-one so the submit-time conversion is a straight copy.
+model BomListCustomItem {
+  id                  String             @id @default(uuid())
+  bomListId           String
+  bomList             BomList            @relation(fields: [bomListId], references: [id], onDelete: Cascade)
+  // Mandatory — drives the IndentItem.name on the spawned procurement indent.
+  name                String
+  qty                 Decimal            @db.Decimal(14, 2)
+  unit                String
+  // Optional — requester's hint. Procurement may override during quoting.
+  estimatedUnitAmount Decimal?           @db.Decimal(14, 2)
+  // Currency the estimated unit price is quoted in. Defaults to INR; a non-INR
+  // custom line carries its currency onto the spawned IndentItem, and BOM-level
+  // totals convert it to INR via the FX table so the rollup stays comparable.
+  currency            String             @default("INR")
+  // Optional categorisation hint for procurement. Falls back to a sensible
+  // default at submit time if omitted (ELECTRONICS_GENERAL_ACCESSORIES).
+  category            ComponentCategory?
+  // Optional context fields — pass through to the spawned IndentItem.
+  description         String?
+  partNumber          String?
+  url                 String?
+  // Why this is needed. Optional in the DB; submit() falls back to a
+  // BOM-aware default if empty so the requester isn't forced to fill
+  // purpose on every line.
+  purpose             String?
+
+  // Per-line approval verdict — same semantics as BomListItem.reviewStatus.
+  // A reviewer can approve / reject this custom row on its own; routeBom
+  // skips REJECTED rows and reviewNote carries the reason to the creator.
+  reviewStatus BomLineReviewStatus @default(PENDING)
+  reviewNote   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([bomListId])
+}
+
+// Cross-role feedback inbox. Every authenticated user can submit; only
+// SUPER_ADMIN can read the inbox. Lightweight by design — one row per
+// submission, optional attachment (image/video) stored as a path under
+// `uploads/feedback/`. Status lets the super-admin triage NEW vs
+// SEEN vs RESOLVED without deleting anything.
+enum FeedbackStatus {
+  NEW
+  SEEN
+  RESOLVED
+}
+
+model Feedback {
+  id             String         @id @default(uuid())
+  // Plain-text body. We don't need rich text for v1 — keeps the surface
+  // small and avoids sanitisation work.
+  message        String
+  // Optional attachment — image OR video. Path is relative
+  // (`uploads/feedback/<filename>`) so we can switch storage backends
+  // later without rewriting rows. MIME is captured so the viewer renders
+  // <img> vs <video> without sniffing the file.
+  attachmentPath String?
+  attachmentMime String?
+  status         FeedbackStatus @default(NEW)
+
+  // Author — Restrict because we keep the row alive even if the author
+  // is later soft-deleted; setting it null would lose attribution. The
+  // super-admin can still see who submitted it via the relation include.
+  createdById String
+  createdBy   User   @relation("FeedbackAuthor", fields: [createdById], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Hot-path queries from the super-admin inbox sort by createdAt desc,
+  // and the unread badge filters by status. Both want indexes.
+  @@index([createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@index([createdById])
+}
+
+// ============== SUBSCRIPTION TRACKING (FINANCE) =================
+//
+// Software / SaaS / app subscriptions the org pays for (Claude, Zoho,
+// Tally, etc). Tracks expiry + payment state + sends escalating renewal
+// reminders so a missed payment doesn't take a critical tool offline.
+//
+// Surface is FINANCE-only at the controller layer — even ASSOCIATE_FINANCE
+// can't see the list. Reminder cron runs every 4 hours and fires:
+//   - 14 days before expiry (once)
+//   - 7  days before expiry (once)
+//   - day of expiry → every 4 hours until status flips to PAID
+//
+// "Mark Paid" rolls expiryDate forward by renewalIntervalDays (if set),
+// resets the per-cycle notification flags, and stamps lastPaidAt /
+// lastPaidBy / lastPaidReference for the audit trail.
+
+enum SubscriptionStatus {
+  PAID
+  UNPAID
+}
+
+model Subscription {
+  id                  String             @id @default(uuid())
+  // Display name — what the row says on the dashboard ("Claude Pro").
+  name                String
+  // Vendor — Anthropic / Zoho Corp / etc. Optional; often duplicates name
+  // for single-product vendors. Useful when grouping by vendor in reports.
+  vendor              String?
+  description         String?
+  // Per-cycle cost. Currency defaults to INR (the most common in this org).
+  amount              Decimal?           @db.Decimal(14, 2)
+  currency            String             @default("INR")
+  // Current cycle's expiry date. Rolls forward when status flips to PAID
+  // (if renewalIntervalDays is set); manually editable otherwise.
+  expiryDate          DateTime
+  // Renewal cadence in days (30 for monthly, 365 for annual, etc.). Optional
+  // — irregular subscriptions can leave it null and the finance admin
+  // edits expiryDate manually on each cycle.
+  renewalIntervalDays Int?
+  status              SubscriptionStatus @default(UNPAID)
+  // Last-paid metadata. lastPaidAt + lastPaidBy stamped each Mark-Paid;
+  // lastPaidReference is a free-text invoice / txn id for the audit trail.
+  lastPaidAt          DateTime?
+  lastPaidById        String?
+  lastPaidBy          User?              @relation("SubscriptionPayer", fields: [lastPaidById], references: [id], onDelete: SetNull)
+  lastPaidReference   String?
+  // Free-form notes — account-holder email, vendor portal login, etc.
+  notes               String?
+  // Vendor portal URL for one-click "manage subscription" navigation.
+  url                 String?
+
+  // Per-cycle notification flags. Set when the matching reminder fires;
+  // reset to false on Mark-Paid so the next cycle reminds fresh.
+  notified14DaysBefore      Boolean   @default(false)
+  notified7DaysBefore       Boolean   @default(false)
+  // Day-of expiry: cron fires every run (every 4 hours) until paid.
+  // Track the LAST fire time so the UI can show "last reminded 2h ago".
+  lastDayOfExpiryNotifiedAt DateTime?
+
+  createdById String
+  createdBy   User      @relation("SubscriptionCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  deletedAt   DateTime?
+
+  @@index([status, expiryDate])
+  @@index([deletedAt])
+  @@index([createdById])
+  @@index([lastPaidById])
+}
+
+// -----------------------------------------------------------------------------
+// DEPRECIATION
+// -----------------------------------------------------------------------------
+
+// Per-period depreciation posting. One row per (asset, period close) — the
+// cron walks every depreciable asset on the 1st of each month and writes
+// an entry stamping the month just closed. The asset's `currentValue` is
+// also decremented in the same transaction so the cached value stays in
+// sync with the ledger.
+//
+// Append-only by design: corrections happen by posting a new entry, never
+// by editing past rows. That keeps the running total auditable end-to-end.
+model DepreciationEntry {
+  id      String     @id @default(uuid())
+  assetId String
+  asset   FixedAsset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  // The accounting period this entry belongs to. periodEnd is the last day
+  // of the month; periodStart is the first. Stored explicitly rather than
+  // derived so the cron can produce arbitrary-length periods later (e.g.
+  // partial month at depreciation start) without UI rewrites.
+  periodStart DateTime
+  periodEnd   DateTime
+
+  // Depreciation for THIS period (always >= 0). Even when the asset has
+  // already hit salvage and the entry posts 0, the row is still written so
+  // the timeline shows a continuous month-by-month log instead of gaps.
+  amount Decimal @db.Decimal(14, 2)
+
+  // Snapshot of the running total AFTER this entry. Stored (vs computed
+  // on read) so the timeline UI doesn't have to walk every prior row for
+  // each asset, and so deleting future entries can't retroactively
+  // distort earlier-displayed totals.
+  accumulatedAfter Decimal @db.Decimal(14, 2)
+  bookValueAfter   Decimal @db.Decimal(14, 2)
+
+  // Which method was active when this entry posted. Captured per-row so
+  // a mid-life method change (Finance switches an asset from SLM to WDV)
+  // doesn't make old entries look like they used the new formula.
+  method DepreciationMethod
+
+  // Who triggered the posting. Null when written by the monthly cron;
+  // set when Finance hits the "Post depreciation now" button manually.
+  postedById String?
+  postedBy   User?   @relation("DepreciationPoster", fields: [postedById], references: [id], onDelete: SetNull)
+  // Free-form note — e.g. "catch-up entry for backdated startDate" or
+  // "manual correction after Schedule-II rate change".
+  notes      String?
+
+  // True for the single synthetic entry that carries everything an asset
+  // depreciated BEFORE it existed in this system.
+  //
+  // Assets bought before go-live would otherwise start at full cost with zero
+  // accumulated depreciation, overstating the register. Recording the opening
+  // figure as a real entry (rather than just adjusting `currentValue`) means
+  // the catch-up loop resumes from it automatically — it already resumes from
+  // the newest entry — and the auditor can see where the opening number came
+  // from instead of finding an unexplained gap at the start of the timeline.
+  // A flag rather than a `notes` convention because this has to be queryable
+  // and unmistakable.
+  isOpeningBalance Boolean @default(false)
+
+  createdAt DateTime @default(now())
+
+  // One entry per asset per period. The cron is idempotent: re-running
+  // for the same month is a clean no-op. Unique constraint also makes the
+  // catch-up loop safe to retry on transient failures.
+  @@unique([assetId, periodEnd])
+  @@index([assetId])
+  @@index([periodEnd])
+  @@index([postedById])
+}
+
+// The master on/off switch for depreciation posting.
+//
+// Single row, following the same shape as BackupConfig. Lives in the database
+// rather than an env var because Finance turns it on and off from the
+// dashboard, and the monthly cron has to see the change without a redeploy.
+//
+// Turning it OFF stops all posting; it does not delete anything already
+// posted, because those entries are the audit trail. Turning it back ON lets
+// the catch-up loop post the months that were missed while it was off — which
+// is deliberate (the assets did lose value in the meantime) and is stated in
+// the confirmation dialog, since it can produce several months of entries at
+// once.
+model DepreciationConfig {
+  id          String    @id @default(uuid())
+  enabled     Boolean   @default(true)
+  // Who last flipped it and why — an auditor asking "why is there no charge
+  // for Q3" deserves an answer from the system, not from memory.
+  changedAt   DateTime?
+  changedById String?
+  changedBy   User?     @relation("DepreciationConfigChanger", fields: [changedById], references: [id], onDelete: SetNull)
+  note        String?
+  updatedAt   DateTime  @updatedAt
+
+  @@index([changedById])
+}
+
+// Per-category depreciation defaults. Finance sets these once (e.g.
+// "Computers depreciate straight-line over 3 years with 5% salvage"),
+// and new assets auto-inherit when their `usefulLifeMonths` etc. are
+// left blank. Keeps the per-asset form a 30-second affair instead of
+// a five-minute one.
+//
+// Defaults to Indian Companies Act 2013 Schedule II useful lives in
+// the seed file. Finance can override per-org without touching the
+// catalog — these settings are runtime, not compile-time.
+model CategoryDepreciationDefault {
+  category            AssetCategory      @id
+  usefulLifeMonths    Int
+  // Stored as a percentage (0–100) for UI clarity. Convert to a multiplier
+  // (× purchaseValue / 100) at calculation time.
+  salvageValuePercent Decimal            @default(0) @db.Decimal(5, 2)
+  depreciationMethod  DepreciationMethod @default(STRAIGHT_LINE)
+  // Plain-English label Finance can surface to the auditor — e.g.
+  // "Companies Act Schedule II — Computers — 3 years SLM, 0% salvage".
+  legalReference      String?
+  updatedAt           DateTime           @updatedAt
+}
+
+// Daily snapshot of live FX rates, INR-based. FxService fetches a keyless feed
+// (open.er-api.com) once a day, sanity-checks it, applies it to the in-memory
+// CURRENCY_TO_INR table, and writes one row here. On boot the service loads the
+// latest row so a restart doesn't revert to the static baseline while waiting
+// for the first fetch — and an extended upstream outage still serves the last
+// known-good rates. Also an audit trail: every approval gate / quote total can
+// be traced back to the exact rates in force at the time.
+model FxRateSnapshot {
+  id                String    @id @default(uuid())
+  // Base currency the rates are expressed against (always INR here — values are
+  // INR per 1 unit of each currency).
+  base              String    @default("INR")
+  // { "USD": 94.81, "EUR": 107.88, ... } — INR per unit, the allowed set only.
+  rates             Json
+  // Where the rates came from, e.g. "open.er-api.com" (or "static" if seeded).
+  source            String
+  // The upstream feed's own "last updated" time, when provided.
+  providerTimestamp DateTime?
+  // When WE fetched + applied it.
+  fetchedAt         DateTime  @default(now())
+
+  @@index([fetchedAt])
+}
+
+/// One browser's Web Push subscription. A user can have several (laptop,
+/// desktop, a second browser), so the unique key is the endpoint — the URL the
+/// push service gave that specific browser install — not the user.
+///
+/// Rows are disposable: a push service returns 404/410 once a subscription is
+/// dead (browser uninstalled, permission revoked, keys rotated) and PushService
+/// deletes it on that signal. Never treat absence as an error.
+model PushSubscription {
+  id        String  @id @default(uuid())
+  userId    String
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  endpoint  String  @unique
+  p256dh    String // client public key, for payload encryption
+  auth      String // client auth secret, for payload encryption
+  // Coarse label for debugging which device stopped receiving; never parsed.
+  userAgent String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+/// Organisation-wide policy the Super Admin can change from Settings.
+///
+/// One row, always. These were compile-time constants and an environment
+/// variable, which meant Finance deciding the CEO bar should be ₹50,000 was a
+/// code change and a redeploy. The env var CEO_APPROVAL_REQUIRED still seeds
+/// the first row so existing installs keep the behaviour they had, and is
+/// ignored afterwards — the database is the source of truth from then on.
+model AppSetting {
+  /// Fixed id so there can only ever be one row to read or write.
+  id String @id @default("singleton")
+
+  /// Is CEO sign-off REQUIRED for indents at or above the threshold?
+  /// False means tech approval alone advances an indent at any amount; the CEO
+  /// lane still exists and a CEO rejection is still honoured.
+  ceoApprovalRequired Boolean @default(false)
+
+  /// The bar, in INR. Non-INR indents are converted before comparison, so a
+  /// USD 3,000 indent cannot slip under it as the bare number 3000.
+  ceoApprovalThreshold Decimal @default(20000) @db.Decimal(14, 2)
+
+  updatedAt   DateTime @default(now()) @updatedAt
+  updatedById String?
+  updatedBy   User?    @relation("AppSettingUpdatedBy", fields: [updatedById], references: [id])
+
+  @@index([updatedById])
+}
+
+/// A private notepad entry.
+///
+/// Procurement asked for somewhere to keep working notes — vendor call
+/// outcomes, part numbers to chase, what to ask for next time — that currently
+/// live in a text file on one person's laptop and are lost when they are off.
+///
+/// Private to its author by design. Notes are working scratch, and a shared pad
+/// changes what people are willing to write in it; if the team later wants a
+/// shared board, that is a visibility column and a deliberate decision, not a
+/// default nobody chose.
+model Note {
+  id     String  @id @default(uuid())
+  /// Optional — an untitled note is a perfectly normal thing to jot.
+  title  String?
+  /// Plain text. No rich text in v1: it keeps the surface small and avoids
+  /// having to sanitise stored HTML on the way back out.
+  body   String  @default("")
+  /// Pinned notes sort first, so the one being worked from stays at the top.
+  pinned Boolean @default(false)
+
+  authorId String
+  author   User   @relation("UserNotes", fields: [authorId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  /// Every read is "this author's notes, newest touched first".
+  @@index([authorId, updatedAt])
+}
+
+/// One uploaded proof of payment.
+///
+/// Payment used to allow exactly one receipt, stored as a path on the row it
+/// belonged to. Real payments are not like that — a transfer split across two
+/// tranches, a bank confirmation plus the vendor's own invoice, a screenshot
+/// that needed a second clearer one — and the single column meant the second
+/// file had nowhere to go.
+///
+/// `paymentReceiptPath` on Indent / VendorAllocation is kept in step with the
+/// FIRST receipt so the many places that read it as "is there proof?" keep
+/// working. It is a mirror, not the source: this table is.
+model PaymentReceipt {
+  id String @id @default(uuid())
+
+  indentId String
+  indent   Indent @relation("IndentPaymentReceipts", fields: [indentId], references: [id], onDelete: Cascade)
+
+  /// Null for the indent-level payment; set when the receipt belongs to one
+  /// vendor order's payment, so the two do not pool into one pile.
+  vendorOrderId String?
+  vendorOrder   VendorOrder? @relation("VendorOrderPaymentReceipts", fields: [vendorOrderId], references: [id], onDelete: Cascade)
+
+  filePath String
+  /// The name the uploader saw, kept for the download filename — the stored
+  /// name carries a timestamp prefix and means nothing to a human.
+  fileName String
+  fileSize Int    @default(0)
+  mimeType String @default("application/octet-stream")
+
+  uploadedById String
+  uploadedBy   User     @relation("PaymentReceiptUploads", fields: [uploadedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@index([indentId])
+  @@index([vendorOrderId])
+  @@index([uploadedById])
+}

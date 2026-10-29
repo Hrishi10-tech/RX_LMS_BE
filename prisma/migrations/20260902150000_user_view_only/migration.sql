@@ -1,0 +1,11 @@
+-- View-only accounts: can read, can never write.
+--
+-- Added for shared lab-terminal logins. A screen sitting in a room is used
+-- by whoever walks past it, so anything it did would be attributed to the
+-- room rather than a person — and the LAB role is not read-only (it can
+-- raise component requests, submit BOM lists and act on asset approvals).
+-- Rather than trust a shared account not to, the account is made incapable.
+--
+-- Enforced by a global interceptor on the request method, so it covers every
+-- endpoint including ones written later. See ViewOnlyInterceptor.
+ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "isViewOnly" BOOLEAN NOT NULL DEFAULT false;

@@ -1,0 +1,31 @@
+# Keep the Docker build context small + secret-free.
+# Anything listed here is invisible to `docker build`.
+
+# Deps / build output — these get regenerated inside the image
+node_modules
+dist
+*.tsbuildinfo
+
+# Secrets and runtime data — must NEVER ship in the image
+.env
+.env.*
+!.env.example
+uploads
+backups
+
+# Local tooling
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+
+# Logs
+*.log
+logs
+
+# Dev/probe scripts in scripts/ that interact with prod data —
+# safer to keep them out of runtime image
+scripts/wipe-test-data.js
+scripts/cleanup-*.ts
+scripts/smoke-test-*.js

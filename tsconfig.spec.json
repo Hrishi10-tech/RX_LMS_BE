@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    // The app builds to CommonJS and runs fine — Node can require() an ESM
+    // dependency. Jest's own module registry cannot, and NestJS 12 is
+    // ESM-only, so the test harness compiles to ESM and runs under Jest's
+    // experimental VM modules instead. See jest.config.js.
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "isolatedModules": true
+  }
+}

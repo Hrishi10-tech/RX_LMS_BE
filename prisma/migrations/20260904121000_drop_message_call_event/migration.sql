@@ -1,0 +1,21 @@
+-- Drop "Message"."callEvent": the last column belonging to the removed
+-- voice/video call feature.
+--
+-- Messages carried an optional `callEvent` string alongside `type` (whose
+-- comment read "text, call_event") so a call could appear inline in the chat
+-- thread as "missed call", "call ended", and so on. With calls gone nothing
+-- writes it, nothing reads it, and the frontend has no branch for
+-- type='call_event' at all — such a row would render as an ordinary message
+-- with no text.
+--
+-- Locally: 0 rows had either a non-null callEvent or type='call_event', so this
+-- drops nothing. On the deployed database there may be historical call entries.
+-- The message ROWS survive this migration untouched — only the extra
+-- `callEvent` label is dropped, and any such row was already rendering blank.
+-- If you want that call history, export it before deploying:
+--   SELECT id, "conversationId", "senderId", type, "callEvent", "createdAt"
+--   FROM "Message" WHERE type = 'call_event' OR "callEvent" IS NOT NULL;
+--
+-- `type` keeps its 'text' default and stays in place: it is a live column on
+-- every message row, and narrowing it is a separate concern from calls.
+ALTER TABLE "Message" DROP COLUMN IF EXISTS "callEvent";

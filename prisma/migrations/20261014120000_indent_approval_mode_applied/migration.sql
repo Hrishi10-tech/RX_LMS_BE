@@ -1,0 +1,11 @@
+-- Which department approval rule was in force when an indent's department
+-- sign-off was decided.
+--
+-- The rule lives on the department and is read live at every signature, so a
+-- department that is switched later leaves no trace of what was required of
+-- the indents already through it. This column is that trace.
+--
+-- Nullable and NOT back-filled on purpose. Existing rows genuinely do not
+-- know which rule applied to them, and filling them from the department's
+-- current mode would record a guess as a fact.
+ALTER TABLE "Indent" ADD COLUMN "approvalModeApplied" "IndentApprovalMode";
