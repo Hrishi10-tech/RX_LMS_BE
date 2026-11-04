@@ -38,12 +38,12 @@ export class InventoryStockService {
    * inside the transaction via a conditional updateMany so we can't
    * commit a negative.
    */
-  async adjustStock(currentUser: AuthenticatedUser, id: string, quantityChange: number, reason: string) {
+  async adjustStock(currentUser: AuthenticatedUser, id: string, quantityChange: number, reason: string, fromProjectId?: string) {
     return this.prisma.$transaction(async (tx) => {
       // Locked so a write-off and an allotment at the same moment cannot both
       // pass against each other's old numbers (see lockItemRows).
       await lockItemRows(tx, [id]);
-      const existing = await tx.inventoryItem.findUnique({ where: { id }, select: { stock: true } });
+      const existing = await tx.inventoryItem.findUnique({ where: { id }, select: { stock: true, unit: true } });
       if (!existing) throw new NotFoundException('Item not found');
 
       // Guard against going below zero. If a concurrent adjust would also
@@ -57,19 +57,39 @@ export class InventoryStockService {
       // it silently — some project would just quietly have fewer parts than the
       // page told them, with nothing recording which one lost out.
       //
-      // So this refuses, and says by how much. That is deliberately a dead end
-      // requiring a human step: deciding WHICH project gives up its parts is
-      // exactly the call software should not make on its own. The clerk frees
-      // the allotment on the Allot Items page, then records the loss.
+      // Deciding WHICH project gives up its parts is the clerk's call, not the
+      // software's — so a removal is taken from the unallotted pool unless the
+      // clerk names a project, in this same window (owner, 4 Nov; it used to
+      // send them to the Allot Items page first). Named, that project's
+      // reservation and the stock go down together, and Item History says
+      // which project it was.
+      let fromNote = '';
       if (quantityChange < 0) {
-        const unallotted = await this.allocation.availableFor(tx, id, null);
         const wanted = Math.abs(quantityChange);
-        if (unallotted < wanted) {
-          throw new BadRequestException(
-            `Only ${unallotted} of this item is unallotted, so ${wanted} cannot be written off. ` +
-              `The rest is reserved for specific projects — reduce an allotment on the Allot Items page first, ` +
-              `so it is recorded which project gave up the stock.`,
-          );
+        if (fromProjectId) {
+          const link = await tx.inventoryItemProject.findUnique({
+            where: { inventoryItemId_projectId: { inventoryItemId: id, projectId: fromProjectId } },
+            select: { allottedQty: true, project: { select: { name: true } } },
+          });
+          const held = Number(link?.allottedQty ?? 0);
+          if (!link || held < wanted) {
+            throw new BadRequestException(
+              `${link?.project?.name ?? 'That project'} holds only ${held} of this item, so ${wanted} cannot come out of its allotment.`,
+            );
+          }
+          await tx.inventoryItemProject.update({
+            where: { inventoryItemId_projectId: { inventoryItemId: id, projectId: fromProjectId } },
+            data: { allottedQty: { decrement: wanted } },
+          });
+          fromNote = ` — taken from ${link.project.name}'s allotment (${held} → ${held - wanted}${existing.unit ? ` ${existing.unit}` : ''})`;
+        } else {
+          const unallotted = await this.allocation.availableFor(tx, id, null);
+          if (unallotted < wanted) {
+            throw new BadRequestException(
+              `Only ${unallotted} of this item is unallotted, so ${wanted} cannot come from there. ` +
+                `Choose the project to take it from, or change the allotment, in this window.`,
+            );
+          }
         }
       }
 
@@ -99,7 +119,7 @@ export class InventoryStockService {
         quantityChange,
         stockAfter: projected,
         performedById: currentUser.id,
-        notes: reason,
+        notes: `${reason}${fromNote}`,
       });
 
       return updated;

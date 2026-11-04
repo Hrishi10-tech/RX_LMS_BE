@@ -3,9 +3,18 @@ import { PrismaClient } from '@prisma/client';
 import { AuthenticatedUser } from '../common/interfaces';
 import { LOW_STOCK_THRESHOLD } from '../common/config/thresholds';
 
-
+/**
+ * Department-scoped dashboard stats for ADMIN role. The caller must be in at
+ * least one admin department — otherwise an empty result is returned so the UI
+ * renders an empty state instead of breaking on missing data.
+ */
 @Injectable()
 export class AdminDashboardService {
+  // Module-level 30s cache. The dashboard fires ~13 parallel queries per hit;
+  // multiple admins hitting at once OR a single admin double-mounting in dev
+  // would multiply that by N for sub-second-fresh data nobody asked for.
+  // Cache key is the sorted dept-id set, so a manager who later admins another
+  // department doesn't see another admin's stale numbers.
   private statsCache = new Map<string, { expires: number; value: any }>();
   private static STATS_TTL_MS = 30_000;
 

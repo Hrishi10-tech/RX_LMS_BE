@@ -407,7 +407,7 @@ export class InventoryController {
     @Param('id') id: string,
     @Body() body: AdjustStockDto,
   ) {
-    return this.inventoryStockService.adjustStock(user, id, body.quantityChange, body.reason);
+    return this.inventoryStockService.adjustStock(user, id, body.quantityChange, body.reason, body.fromProjectId);
   }
 
   @Post('receive-indent')

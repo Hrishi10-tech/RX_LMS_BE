@@ -1,4 +1,4 @@
-import { IsNumber, IsString, IsNotEmpty, Max, Min, MaxLength } from 'class-validator';
+import { IsNumber, IsString, IsNotEmpty, IsOptional, IsUUID, Max, Min, MaxLength } from 'class-validator';
 
 // Bound the signed delta so a fat-fingered / abusive adjustment can't overflow
 // the Decimal(14,2) stock column. Symmetric because the delta may be negative.
@@ -21,4 +21,13 @@ export class AdjustStockDto {
   @IsNotEmpty()
   @MaxLength(500)
   reason!: string;
+
+  /**
+   * A removal taken out of this project's allotment instead of the unallotted
+   * pool — the clerk names which project gave the parts up, in the same
+   * window (owner, 4 Nov). Ignored when adding stock.
+   */
+  @IsOptional()
+  @IsUUID()
+  fromProjectId?: string;
 }
