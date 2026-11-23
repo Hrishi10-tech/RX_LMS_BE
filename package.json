@@ -44,6 +44,7 @@
     "class-validator": "^0.14.1",
     "compression": "^1.8.2",
     "express": "^5.2.1",
+    "firebase-admin": "^13.10.0",
     "helmet": "^8.1.0",
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.4.0",

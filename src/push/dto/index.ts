@@ -1,4 +1,4 @@
-import { IsObject, IsString, IsUrl, MaxLength, ValidateBy, ValidateNested } from 'class-validator';
+import { IsIn, IsNotEmpty, IsObject, IsString, IsUrl, MaxLength, ValidateBy, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 import { isAllowedPushEndpoint } from '../push-endpoint.util';
 
@@ -41,4 +41,22 @@ export class UnsubscribePushDto {
   @IsString()
   @MaxLength(2048)
   endpoint!: string;
+}
+
+/** A phone app install's FCM registration token (typically ~150-200 chars). */
+export class RegisterFcmTokenDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(4096)
+  token!: string;
+
+  @IsIn(['android', 'ios'])
+  platform!: 'android' | 'ios';
+}
+
+export class UnregisterFcmTokenDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(4096)
+  token!: string;
 }

@@ -43,6 +43,7 @@ const DELIBERATELY_EXCLUDED = new Set([
   'PasswordResetToken', // short-lived secrets; restoring revives dead links
   'RevokedToken',       // denylist of long-expired JWTs
   'PushSubscription',   // endpoints bound to one deployment's VAPID keys
+  'FcmToken',           // app-install tokens bound to one deployment's Firebase project
 ]);
 
 const schemaModels = (): string[] =>

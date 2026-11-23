@@ -53,7 +53,24 @@ export class NotificationsService {
     };
   }
 
-  private pushLive(row: NotificationRow) {
+  /**
+   * String-only `data` for the phone app's FCM message. Null/empty fields are
+   * omitted (FCM rejects non-string values). The Notification model has no
+   * metadata column, so there is no `metadata` key today.
+   */
+  static fcmData(
+    row: { type?: string | null; relatedEntityType?: string | null; relatedEntityId?: string | null },
+    notificationId?: string,
+  ): Record<string, string> {
+    const data: Record<string, string> = {};
+    if (notificationId) data.notificationId = notificationId;
+    if (row.type) data.type = String(row.type);
+    if (row.relatedEntityType) data.relatedEntityType = row.relatedEntityType;
+    if (row.relatedEntityId) data.relatedEntityId = row.relatedEntityId;
+    return data;
+  }
+
+  private pushLive(row: NotificationRow, notificationId?: string) {
     const payload = { type: 'notification:new', notification: this.notificationPayload(row) };
     // Deferred to the next tick so the emit lands after the caller's transaction commits.
     setImmediate(() => {
@@ -65,7 +82,10 @@ export class NotificationsService {
       // Web Push in parallel: the socket only reaches an OPEN tab, this reaches
       // a closed browser. Both carry the same `tag`, so when a tab happens to be
       // open the two banners collapse into one instead of double-notifying.
-      void this.push.sendToUsers([row.userId], this.webPushPayload(row));
+      void this.push.sendToUsers([row.userId], {
+        ...this.webPushPayload(row),
+        data: NotificationsService.fcmData(row, notificationId),
+      });
     });
   }
 
@@ -129,6 +149,8 @@ export class NotificationsService {
             ? `${g.payload.relatedEntityType || 'entity'}:${g.payload.relatedEntityId}`
             : undefined,
           url: NotificationsService.openUrl(g.payload as any),
+          // No notificationId here: createMany returns no row ids.
+          data: NotificationsService.fcmData(g.payload),
         });
       }
     });
@@ -164,7 +186,7 @@ export class NotificationsService {
       return null;
     }
     const created = await client.notification.create({ data });
-    this.pushLive(data);
+    this.pushLive(data, created?.id);
     return created;
   }
 

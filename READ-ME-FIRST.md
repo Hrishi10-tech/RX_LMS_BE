@@ -4,6 +4,62 @@ This is the only document you need. Your job is the deploy: server settings,
 build, start, confirm it is up. Everything inside the app (backups, checks,
 testing) is done by us.
 
+## 23 November update — phone push notifications (do this)
+
+This release is **backend only**, in `lms-backend.zip`. It lets the new LMS
+phone apps (Android and iPhone) receive notifications through Firebase. If the
+AWS move further down is already done, this is a normal update of the running
+backend. If it is not done yet, do the AWS move first, then this.
+
+**What changes**
+
+| | |
+|---|---|
+| Database | One update, `20261123120000_fcm_tokens`, applied automatically on start. It only **adds** a new table (`FcmToken`); existing data is untouched. |
+| Packages | One new package, `firebase-admin`. `npm ci` installs it; nothing to do by hand. |
+| Settings | One new setting (below). Keep every existing setting exactly as it is. |
+| Frontend | **No change.** Do not redeploy the website. |
+
+**Step 1: backup.** Take a manual snapshot of the Lightsail database before
+deploying.
+
+**Step 2: add the new setting.** We send you the value privately. It is the
+Firebase service-account file, which is a secret: never put it in the code,
+the image or a repository.
+
+- `FIREBASE_SERVICE_ACCOUNT_JSON` = the whole JSON file as **one line**.
+  Make it one line with `jq -c . firebase-service-account.json`.
+- **Or**, if you mount the file on the server instead:
+  `FIREBASE_SERVICE_ACCOUNT_PATH=/path/to/firebase-service-account.json`.
+  Use one of the two, not both.
+
+**Step 3: deploy.**
+- Docker: rebuild the backend image from the unzipped `lms-backend.zip` and
+  replace the running container. Still exactly **one** running copy. The
+  database update runs on start.
+- PM2: in the backend folder run `npm ci`, `npx prisma generate`,
+  `npm run build`, `npx prisma migrate deploy`, then
+  `pm2 delete lab-management-backend; pm2 start ecosystem.config.js`. Use
+  `delete` + `start`, not `restart`, so PM2 picks up the new setting.
+
+**Step 4: confirm.** The backend log on start must show:
+- `20261123120000_fcm_tokens` applied, and "All migrations have been
+  successfully applied" (Docker), or the same from `prisma migrate deploy` (PM2);
+- **`FCM enabled (project ibeat-app) — phone apps can get push.`**
+
+If it says `FCM disabled`, the setting is missing or not valid JSON. The API
+keeps working (website notifications too), so fix the setting and start again.
+Then `curl -s https://api.rxlms.store/api/health` must still return
+`"status":"ok"`.
+
+**If something is wrong:** go back to the previous backend image or build.
+The new table does no harm to the old code, so the database does not need to
+be restored.
+
+**Send us:** the `FCM enabled …` log line and the health check output.
+
+---
+
 > **29 October: this release moves the app from Railway to AWS, database
 > included.** Follow **"Moving to AWS"** directly below, not Steps 0–6
 > (those are the old in-place Railway update and are kept only for

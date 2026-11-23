@@ -1,8 +1,8 @@
-import { Body, Controller, Get, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Post, Req, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../common/guards';
 import { CurrentUser, Public } from '../common/decorators';
 import { PushService } from './push.service';
-import { SubscribePushDto, UnsubscribePushDto } from './dto';
+import { RegisterFcmTokenDto, SubscribePushDto, UnregisterFcmTokenDto, UnsubscribePushDto } from './dto';
 
 @Controller('push')
 export class PushController {
@@ -33,5 +33,20 @@ export class PushController {
   @UseGuards(JwtAuthGuard)
   unsubscribe(@CurrentUser() user: any, @Body() dto: UnsubscribePushDto) {
     return this.push.unsubscribe(user.id, dto.endpoint);
+  }
+
+  /** Phone app: register (or move to this user) an FCM registration token. */
+  @Post('fcm/register')
+  @UseGuards(JwtAuthGuard)
+  registerFcm(@CurrentUser() user: any, @Body() dto: RegisterFcmTokenDto) {
+    return this.push.registerFcmToken(user.id, dto.token, dto.platform);
+  }
+
+  /** Phone app: forget this install's token (call before/at logout). */
+  @Post('fcm/unregister')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(200)
+  unregisterFcm(@CurrentUser() user: any, @Body() dto: UnregisterFcmTokenDto) {
+    return this.push.unregisterFcmToken(user.id, dto.token);
   }
 }

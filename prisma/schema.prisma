@@ -497,6 +497,7 @@ model User {
   updatedAt             DateTime           @updatedAt
   deletedAt             DateTime?
   pushSubscriptions     PushSubscription[]
+  fcmTokens             FcmToken[]
   /// Settings changes this user made.
   appSettingUpdates     AppSetting[]       @relation("AppSettingUpdatedBy")
   /// Private notepad entries.
@@ -725,9 +726,9 @@ model InventoryItem {
   totalReturned Decimal @default(0) @db.Decimal(14, 2)
   totalDisposed Decimal @default(0) @db.Decimal(14, 2)
 
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
-  deletedAt DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  deletedAt      DateTime?
   /// Set, together with deletedAt, when "Undo upload" took this row back.
   ///
   /// The owner's rule (28 Oct): an undone upload counts as never having
@@ -3242,6 +3243,27 @@ model PushSubscription {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+/// One phone app install's Firebase Cloud Messaging registration token — the
+/// mobile counterpart of PushSubscription. The token identifies the install,
+/// not the person, so it is unique on its own; when another account signs in on
+/// the same phone the row moves to that user.
+///
+/// Rows are disposable: FCM answers registration-token-not-registered /
+/// invalid-registration-token for dead tokens and PushService deletes them.
+model FcmToken {
+  id       String @id @default(uuid())
+  userId   String
+  user     User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token    String @unique
+  platform String // 'android' | 'ios'
+
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  lastSeenAt DateTime @default(now())
 
   @@index([userId])
 }

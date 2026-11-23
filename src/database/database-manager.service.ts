@@ -44,6 +44,8 @@ import { spawn } from 'child_process';
  *   PushSubscription    browser endpoints bound to one deployment's VAPID
  *                       keys. Restored elsewhere they are dead addresses that
  *                       the notifier retries against.
+ *   FcmToken            phone app install tokens bound to one deployment's
+ *                       Firebase project; same reasoning as PushSubscription.
  *
  * Everything else belongs in the list above. It is not a judgement call about
  * importance: the restore TRUNCATEs ... CASCADE, so any table with a foreign
